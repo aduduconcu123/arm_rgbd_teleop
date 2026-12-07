@@ -119,7 +119,7 @@ mapper:
   homing_frames: 5
   homing_max_spread_m: 0.025
   homing_max_angle_deg: 18.0
-  position_scale: 1.5
+  position_scale: 1.8
   rot_scale: 1.0
   max_wrist_angle_deg: 175.0
   camera_preset: front_facing
