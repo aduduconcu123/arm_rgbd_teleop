@@ -22,6 +22,12 @@ from arm_rgbd_teleop.camera_depth import CameraIntrinsics, RealSenseDepthCamera
 from arm_rgbd_teleop.hand_rgbd_tracker import HandRGBDTracker, HandObservation
 from arm_rgbd_teleop.teleop_mapper import TeleopMapper
 
+HAND_CONNECTIONS = ((0, 1), (1, 2), (2, 3), (3, 4),
+                    (0, 5), (5, 6), (6, 7), (7, 8),
+                    (5, 9), (9, 10), (10, 11), (11, 12),
+                    (9, 13), (13, 14), (14, 15), (15, 16),
+                    (13, 17), (17, 18), (18, 19), (19, 20), (0, 17))
+
 
 def label(image: np.ndarray, message: str, x: int, y: int,
           color: tuple[int, int, int] = (255, 255, 255), scale: float = 0.55) -> None:
@@ -48,9 +54,27 @@ def transform_aligned_frames(color: np.ndarray, raw: np.ndarray, filtered: np.nd
 
 
 def draw_rgb(color: np.ndarray, obs: HandObservation, intr: CameraIntrinsics,
-             axis_length_px: int = 55) -> np.ndarray:
+             axis_length_px: int = 55, show_debug: bool = False) -> np.ndarray:
     """Draw the palm center and projected finger, thumb, and palm axes."""
     panel = color.copy()
+    if show_debug:
+        if obs.palm_core_roi is not None:
+            x0, y0, core = obs.palm_core_roi
+            region = panel[y0:y0 + core.shape[0], x0:x0 + core.shape[1]]
+            pixels = core > 0
+            region[pixels] = (0.55 * region[pixels] +
+                              0.45 * np.array([0, 255, 0], dtype=np.float32)).astype(np.uint8)
+        if obs.roi_box is not None:
+            x0, y0, x1, y1 = obs.roi_box
+            roi_color = ((0, 255, 255) if obs.tracking_mode == "TRACK" else
+                         (0, 0, 255) if obs.tracking_mode == "SEARCH" else (0, 165, 255))
+            cv2.rectangle(panel, (x0, y0), (x1 - 1, y1 - 1), roi_color, 2)
+        if obs.landmarks_uv is not None and obs.landmarks_uv.shape == (21, 2):
+            points = np.rint(obs.landmarks_uv).astype(np.int32)
+            for first, second in HAND_CONNECTIONS:
+                cv2.line(panel, tuple(points[first]), tuple(points[second]), (255, 255, 0), 1)
+            for point in points:
+                cv2.circle(panel, tuple(point), 2, (255, 0, 255), -1)
     if obs.center_uv is not None:
         cv2.circle(panel, obs.center_uv, int(obs.palm_radius_px), (255, 255, 255), 2)
         cv2.circle(panel, obs.center_uv, 4, (0, 0, 255), -1)
@@ -195,7 +219,9 @@ def main() -> None:
             if writer is not None:
                 log_row(writer, started, raw, filtered, obs, mapper, (frame_time - started) * 1000)
             if frame_time - last_draw >= 1 / 15:
-                rgb = draw_rgb(color, obs, intr, config["orientation"].get("axis_display_length_px", 55))
+                rgb = draw_rgb(color, obs, intr,
+                               config["orientation"].get("axis_display_length_px", 55),
+                               tracker.debug_overlay)
                 hand_status = "LOST" if mapper.hand_lost else "OK"
                 grip_pct = f"{100 * obs.gripper_close:.0f}%" if obs.gripper_close is not None else "--"
                 target = mapper.last_target
@@ -208,7 +234,15 @@ def main() -> None:
                 if mapper.state.value == "HOMING":
                     status += f" | Home {len(mapper.samples)}/{mapper.mapper['homing_frames']}"
                 label(rgb, status, 10, 50, (0, 0, 255) if mapper.hand_lost else (0, 255, 255), 0.45)
-                label(rgb, "h:Home  Space:Clutch  r:Reset  q:Quit", 10, rgb.shape[0] - 12, (220, 220, 220), 0.48)
+                if tracker.debug_overlay:
+                    z_text = f"{obs.position_m[2]:.3f}" if obs.position_m is not None else "--"
+                    grip_text = f"{obs.gripper_close:.2f}" if obs.gripper_close is not None else "--"
+                    hud = (f"FPS:{fps:.1f} Latency:{(frame_time - started) * 1000:.1f}ms "
+                           f"Mode:{obs.tracking_mode} Z:{z_text}m "
+                           f"Valid:{obs.valid_depth_pixels} Grip:{grip_text}")
+                    label(rgb, hud, 10, 74, (0, 255, 255), 0.43)
+                label(rgb, "h:Home  Space:Clutch  r:Reset  v:Debug  q:Quit", 10,
+                      rgb.shape[0] - 12, (220, 220, 220), 0.48)
                 cv2.imshow(title, rgb)
                 last_draw = frame_time
             key = cv2.waitKey(1) & 0xFF
@@ -225,6 +259,8 @@ def main() -> None:
             elif key == ord("m"):
                 mode = "pca_3d" if tracker.orientation_mode == "hybrid_palm_plane" else "hybrid_palm_plane"
                 tracker.set_orientation_mode(mode)
+            elif key == ord("v"):
+                tracker.debug_overlay = not tracker.debug_overlay
             elif key == ord("l"):
                 if log_file is not None:
                     log_file.close()

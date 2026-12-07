@@ -11,9 +11,11 @@ depth:
   z_max: 0.85
   sdk_spatial: false
   sdk_temporal: true
-  sdk_hole_filling: true
-  opencv_filter: none  # median, bilateral, or none
-  opencv_kernel: 5
+  sdk_temporal_alpha: 0.75  # Favor the current frame to limit motion lag.
+  sdk_hole_filling: false  # Do not copy background depth across finger edges.
+  opencv_filter: median
+  opencv_kernel: 3
+  max_filter_delta_m: 0.03  # Keep original depth at sharp foreground edges.
   morphological_closing: false
 segmentation:
   mode: mediapipe_depth  # mediapipe_depth, depth_histogram, or kmeans
@@ -30,6 +32,18 @@ segmentation:
   max_jump_px: 110
   max_depth_jump_m: 0.10
   lock_reacquire_frames: 3
+  search_width: 320
+  search_height: 240
+  track_input_size: 256
+  roi_scale: 2.0  # Track crop relative to the previous 21-point hand box.
+  roi_min_px: 192
+  roi_max_px: 360
+  roi_miss_expand: 1.25
+  palm_core_fraction: 0.55
+  palm_min_valid_pixels: 15
+  palm_mad_sigma: 3.0
+  palm_min_inlier_delta_m: 0.006
+  palm_max_inlier_delta_m: 0.04
   opening_kernel_px: 5
   closing_kernel_px: 5
   min_component_extent: 0.16
@@ -40,6 +54,9 @@ gesture:
   grip_close_threshold: 0.80
   grip_ema_alpha: 0.30
   grip_deadzone: 0.02
+  grip_curl_weight: 0.65  # Balance bend angle and wrist-to-tip extension.
+  grip_extension_close_ratio: 1.15
+  grip_extension_open_ratio: 1.75
   grip_curl_close: 0.20
   grip_curl_open: 0.45
   grip_alpha: 0.65
@@ -50,8 +67,9 @@ gesture:
   open_min_defects: 2
 orientation:
   mode: hybrid_palm_plane  # hybrid_palm_plane, pca_3d, or none
-  ori_deadband_deg: 2.0
-  ori_smooth_alpha: 0.25
+  target_hand: null  # Set Right or Left to lock teleop to one hand.
+  handedness_min_confidence: 0.70
+  handedness_vote_frames: 3
   axis_display_length_px: 55
   pca_stride: 4
   landmark_depth_radius_px: 8
@@ -60,6 +78,8 @@ orientation:
   landmark_input_width: 224
   landmark_async: false
   landmark_cache_frames: 2
+debug:
+  show_overlay: false  # Toggle ROI, skeleton, and palm core with v.
 filters:
   position_deadzone_m: 0.05
   pos_deadzone_m: 0.005

@@ -20,19 +20,23 @@ class CameraIntrinsics:
 
 
 def preprocess_depth(depth_m: np.ndarray, config: dict) -> np.ndarray:
-    """Denoise metric depth and fill only small interior holes."""
+    """Denoise valid metric depth without moving foreground boundaries."""
     depth = np.asarray(depth_m, dtype=np.float32)
-    valid = np.isfinite(depth) & (depth > 0)
+    z_min = float(config.get("z_min", 0.0))
+    z_max = float(config.get("z_max", np.inf))
+    valid = np.isfinite(depth) & (depth > 0) & (depth >= z_min) & (depth <= z_max)
     work = np.where(valid, depth, 0).astype(np.float32)
     method = config.get("opencv_filter", "none")
     kernel = int(config.get("opencv_kernel", 5)) | 1
     if method == "median":
-        # Median over zero-filled data would erode edges; restore validity below.
-        work = cv2.medianBlur(work, kernel)
+        candidate = cv2.medianBlur(work, min(max(kernel, 3), 5))
     elif method == "bilateral":
-        work = cv2.bilateralFilter(work, kernel, 0.03, 4.)
+        candidate = cv2.bilateralFilter(work, kernel, 0.03, 4.)
     elif method != "none":
         raise ValueError(f"Unsupported depth filter: {method}")
+    if method != "none":
+        max_delta = float(config.get("max_filter_delta_m", 0.03))
+        work = np.where(valid & (np.abs(candidate - work) <= max_delta), candidate, work)
     if config.get("morphological_closing", True) and not config.get("sdk_hole_filling", False):
         closed = cv2.morphologyEx(valid.astype(np.uint8), cv2.MORPH_CLOSE,
                                   np.ones((3, 3), np.uint8)).astype(bool)
@@ -86,8 +90,13 @@ class RealSenseDepthCamera:
                 except (RuntimeError, TypeError):
                     pass
         try:
-            self.temporal.set_option(rs.option.filter_smooth_alpha, 0.75)
+            self.temporal.set_option(rs.option.filter_smooth_alpha,
+                                     float(self.depth_config.get("sdk_temporal_alpha", 0.75)))
         except (RuntimeError, TypeError):
+            pass
+        try:
+            self.temporal.set_option(rs.option.holes_fill, 0)
+        except (AttributeError, RuntimeError, TypeError):
             pass
         self.depth_scale = self.profile.get_device().first_depth_sensor().get_depth_scale()
         self.intrinsics: CameraIntrinsics | None = None
@@ -131,6 +140,11 @@ class RealSenseDepthCamera:
             if self.depth_config.get("sdk_hole_filling", True):
                 preprocess_config = {**self.depth_config, "sdk_hole_filling": True}
             depth = preprocess_depth(depth, preprocess_config)
+        else:
+            low = float(self.depth_config.get("z_min", 0.0))
+            high = float(self.depth_config.get("z_max", np.inf))
+            depth = np.where(np.isfinite(depth) & (depth > 0) &
+                             (depth >= low) & (depth <= high), depth, 0).astype(np.float32)
         color = np.asanyarray(color_frame.get_data()).copy()
         return color, raw, depth, self.intrinsics
 
