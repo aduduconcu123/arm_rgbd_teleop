@@ -1,0 +1,129 @@
+camera:
+  width: 640
+  height: 480
+  fps: 30
+  wait_timeout_ms: 2000
+  threaded_capture: true
+  flip_horizontal: false
+  flip_vertical: false
+depth:
+  z_min: 0.25
+  z_max: 0.85
+  sdk_spatial: false
+  sdk_temporal: true
+  sdk_hole_filling: true
+  opencv_filter: none  # median, bilateral, or none
+  opencv_kernel: 5
+  morphological_closing: false
+segmentation:
+  mode: mediapipe_depth  # mediapipe_depth, depth_histogram, or kmeans
+  blind_spot_hold_s: 0.12
+  palm_depth_tol_m: 0.045
+  histogram_bins: 40
+  depth_window_m: 0.09
+  kmeans_clusters: 3
+  use_ycrcb_skin_fusion: false
+  skin_cr: [133, 173]
+  skin_cb: [77, 127]
+  min_hand_area_px: 1000
+  max_component_area_ratio: 0.30
+  max_jump_px: 110
+  max_depth_jump_m: 0.10
+  lock_reacquire_frames: 3
+  opening_kernel_px: 5
+  closing_kernel_px: 5
+  min_component_extent: 0.16
+  max_component_aspect: 4.0
+gesture:
+  continuous_gripper: true
+  grip_open_threshold: 0.20
+  grip_close_threshold: 0.80
+  grip_ema_alpha: 0.30
+  grip_deadzone: 0.02
+  grip_curl_close: 0.20
+  grip_curl_open: 0.45
+  grip_alpha: 0.65
+  close_solidity: 0.80
+  open_solidity: 0.75
+  defect_depth_ratio: 0.35
+  close_max_defects: 1
+  open_min_defects: 2
+orientation:
+  mode: hybrid_palm_plane  # hybrid_palm_plane, pca_3d, or none
+  ori_deadband_deg: 2.0
+  ori_smooth_alpha: 0.25
+  axis_display_length_px: 55
+  pca_stride: 4
+  landmark_depth_radius_px: 8
+  landmark_max_depth_delta_m: 0.08
+  landmark_min_span_m: 0.015
+  landmark_input_width: 224
+  landmark_async: false
+  landmark_cache_frames: 2
+filters:
+  position_deadzone_m: 0.05
+  pos_deadzone_m: 0.005
+  rot_deadzone_deg: 1.0
+  rotation_deadzone_deg: 1.0
+  min_cutoff: 1.1
+  beta: 1.8
+  d_cutoff: 1.0
+  slerp_alpha: 0.60
+  slerp_fast_alpha: 0.95
+  slerp_fast_angle_deg: 15.0
+  rotation_outlier_deg: 90.0
+  rotation_outlier_reacquire_frames: 1
+  rotation_outlier_consistency_deg: 25.0
+  rotation_reacquire_max_deg: 180.0
+  max_step_m: 0.04
+  max_rot_step_deg: 180.0
+  gripper_debounce_frames: 2
+vertical_motion:
+  displacement_threshold_m: 0.012
+  velocity_window_s: 0.20
+  velocity_threshold_m_s: 0.018
+  min_velocity_travel_m: 0.005
+  debounce_frames: 2
+mapper:
+  calib_auto: false
+  calib_auto_hold_s: 0.0
+  pitch_only_wrist: false
+  pitch_scale: 1.0
+  max_pitch_rad: 1.25
+  pitch_sign: -1.0
+  roll_scale: 1.0
+  max_roll_rad: 1.57
+  roll_sign: 1.0
+  wrist_deadzone_rad: 0.04
+  wrist_smooth_alpha: 0.25
+  homing_frames: 5
+  homing_max_spread_m: 0.025
+  homing_max_angle_deg: 18.0
+  position_scale: 1.5
+  rot_scale: 1.0
+  max_wrist_angle_deg: 175.0
+  camera_preset: front_facing
+  axis_presets:
+    front_facing: [[0, 0, -1], [1, 0, 0], [0, -1, 0]]
+    front_facing_mirrored: [[0, 0, -1], [-1, 0, 0], [0, -1, 0]]
+    table_upward: [[0, -1, 0], [-1, 0, 0], [0, 0, 1]]
+  home_position_m: [0.30, 0.0, 0.25]
+  home_quaternion_xyzw: [0.0, 0.0, 0.0, 1.0]
+  workspace_m:
+    min: [-0.60, -0.60, -0.05]
+    max: [0.65, 0.60, 0.75]
+  workspace_radius_m: [0.12, 0.52]
+  rotation_axes_enabled: [false, false, false]
+  lock_wrist_orientation: false
+mujoco:
+  model_path: ~/ReBot_Arm_DigitalTwin_RS/rebotarm_ros2_RS/src/rebotarm_mujoco_rs/models/rs_grasp_scene.xml
+  position_only: false
+  max_dq_rad: 0.20
+  wrist_bind_joints: []
+  direct_wrist_pitch_joint: true
+  wrist_pitch_joint_index: 3
+  direct_wrist_roll_joint: true
+  wrist_roll_joint_index: 5
+  locked_joint_indices: [4]
+  damping: 0.07
+  max_joint_step: 0.12

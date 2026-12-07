@@ -1,0 +1,12 @@
+.venv/
+.vscode/
+venv/
+__pycache__/
+*.py[cod]
+build/
+install/
+log/
+logs/
+ws_dump.txt
+*.zip
+.pytest_cache/
