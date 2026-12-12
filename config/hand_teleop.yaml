@@ -39,6 +39,13 @@ segmentation:
   roi_min_px: 192
   roi_max_px: 360
   roi_miss_expand: 1.25
+  roi_velocity_damping: 0.65
+  depth_jump_miss_gain: 0.35
+  depth_jump_max_scale: 2.0
+  landmark_2d_ema_alpha: 0.55
+  max_num_hands: 1
+  low_light_clahe: false
+  low_light_threshold: 65
   palm_core_fraction: 0.55
   palm_min_valid_pixels: 15
   palm_mad_sigma: 3.0
@@ -78,11 +85,15 @@ orientation:
   landmark_input_width: 224
   landmark_async: false
   landmark_cache_frames: 2
+  fusion_min_landmarks: 4
+  fusion_max_depth_spread_m: 0.08
+  fusion_max_angle_deg: 25.0
+  fusion_alpha: 0.20
 debug:
   show_overlay: false  # Toggle ROI, skeleton, and palm core with v.
 filters:
-  position_deadzone_m: 0.05
-  pos_deadzone_m: 0.005
+  position_deadzone_m: 0.005  # Robot target soft deadzone, meters.
+  pos_deadzone_m: 0.005  # Hand displacement deadzone, meters.
   rot_deadzone_deg: 1.0
   rotation_deadzone_deg: 1.0
   min_cutoff: 1.1

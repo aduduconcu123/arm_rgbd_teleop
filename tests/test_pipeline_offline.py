@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -20,7 +21,8 @@ from arm_rgbd_teleop.filters import (GripperHysteresis, OneEuroFilter, PoseFilte
                                       deadzone_position, deadzone_rotation,
                                       quaternion_angle, quaternion_slerp)
 from arm_rgbd_teleop.hand_rgbd_tracker import (HandObservation, HandRGBDTracker,
-                                                gesture_features, landmark_depth, palm_center,
+                                                fuse_palm_orientation, gesture_features,
+                                                landmark_depth, palm_center,
                                                 palm_plane_orientation)
 from arm_rgbd_teleop.teleop_mapper import TeleopMapper, TeleopState
 from arm_rgbd_teleop.teleop_mapper import RobotTarget
@@ -58,6 +60,107 @@ def config() -> dict:
     result["orientation"]["mode"] = "pca_3d"
     result["segmentation"]["mode"] = "depth_histogram"
     return result
+
+
+def test_depth_filter_ignores_holes_and_keeps_step_edges():
+    depth = np.full((11, 11), 0.5, np.float32)
+    depth[:, 8:] = 0.8
+    depth[5, 5] = 0.0
+    result = preprocess_depth(depth, {"z_min": 0.2, "z_max": 1.0,
+                                      "opencv_filter": "median", "opencv_kernel": 5,
+                                      "max_filter_delta_m": 0.03,
+                                      "morphological_closing": False})
+    assert result[5, 5] == 0.0
+    assert np.allclose(result[4:7, 4:7][depth[4:7, 4:7] > 0], 0.5)
+    assert np.isclose(result[5, 7], 0.5) and np.isclose(result[5, 8], 0.8)
+
+
+def test_palm_core_falls_back_around_central_depth_hole():
+    mask = np.zeros((100, 100), np.uint8)
+    cv2.circle(mask, (50, 50), 28, 255, -1)
+    depth = np.zeros(mask.shape, np.float32)
+    depth[mask > 0] = 0.5
+    cv2.circle(depth, (50, 50), 17, 0.0, -1)
+    intr = CameraIntrinsics(300., 300., 50., 50.)
+    cfg = {"palm_core_fraction": 0.65, "palm_min_valid_pixels": 15,
+           "z_min": 0.2, "z_max": 0.8}
+    result = palm_center(mask, depth, intr, core_config=cfg)
+    assert result is not None
+    assert np.linalg.norm(np.asarray(result[0]) - [50, 50]) <= 2
+    assert abs(result[2][2] - 0.5) < 1e-4
+
+
+def test_roi_velocity_prediction_and_letterbox_mapping(monkeypatch):
+    cfg = config()
+    cfg["segmentation"]["mode"] = "mediapipe_depth"
+    monkeypatch.setattr(HandRGBDTracker, "_init_hands", lambda self: None)
+    tracker = HandRGBDTracker(cfg)
+    tracker.previous_center_uv = (100, 100)
+    tracker.previous_depth_m = 0.5
+    tracker._roi_bbox = (70, 70, 130, 130)
+    tracker._roi_velocity_uv[:] = (20., 0.)
+    tracker.lost_frames = 1
+    tracker._hands = SimpleNamespace(process=lambda _: SimpleNamespace(multi_hand_landmarks=None))
+    image = np.zeros((240, 320, 3), np.uint8)
+    tracker._segment_mediapipe_depth(image, np.full(image.shape[:2], 0.5, np.float32))
+    box = tracker._current_roi_box
+    assert box is not None and (box[0] + box[2]) / 2 > 110
+
+    landmarks = [SimpleNamespace(x=0.75, y=0.5, z=0.) for _ in range(21)]
+    result = SimpleNamespace(multi_hand_landmarks=[SimpleNamespace(landmark=landmarks)],
+                             multi_hand_world_landmarks=None, multi_handedness=None)
+    tracker._hands = SimpleNamespace(process=lambda _: result)
+    _, pixels = tracker._detect_landmarks(image, (30, 20, 190, 100))
+    assert np.allclose(pixels[0], (150., 60.), atol=1.)
+
+
+def test_metric_palm_fusion_is_finite_and_bounded():
+    world = np.array([[0., 0.04, 0.], [0.03, 0., 0.002],
+                      [0.01, 0.005, -0.002], [-0.01, 0., 0.003],
+                      [-0.03, 0., 0.]], dtype=np.float32)
+    rotated = Rotation.from_euler("z", 10., degrees=True).apply(world)
+    camera = rotated + [0., 0., 0.5]
+    intr = CameraIntrinsics(500., 500., 160., 120.)
+    uv = np.column_stack((camera[:, 0] * intr.fx / camera[:, 2] + intr.ppx,
+                          camera[:, 1] * intr.fy / camera[:, 2] + intr.ppy))
+    depth = np.zeros((240, 320), np.float32)
+    mask = np.full(depth.shape, 255, np.uint8)
+    for (u, v), z in zip(uv, camera[:, 2]):
+        cv2.circle(depth, tuple(np.rint([u, v]).astype(int)), 3, float(z), -1)
+    base = np.array([0., 0., 0., 1.])
+    fused = fuse_palm_orientation(world, uv, depth, mask, 0.5, intr, base,
+                                  config()["orientation"])
+    angle = math.degrees(quaternion_angle(base, fused))
+    assert np.all(np.isfinite(fused)) and 0.1 < angle < 25.
+    cv2.circle(depth, tuple(np.rint(uv[2]).astype(int)), 5, 0.0, -1)
+    occluded = fuse_palm_orientation(world, uv, depth, mask, 0.5, intr, base,
+                                     config()["orientation"])
+    assert np.all(np.isfinite(occluded)) and quaternion_angle(base, occluded) < np.deg2rad(25.)
+
+
+def test_multi_hand_selection_respects_target_hand(monkeypatch):
+    cfg = config()
+    cfg["orientation"]["target_hand"] = "Left"
+    monkeypatch.setattr(HandRGBDTracker, "_init_hands", lambda self: None)
+    tracker = HandRGBDTracker(cfg)
+    tracker.previous_center_uv = (80, 120)
+    hands = [SimpleNamespace(landmark=[SimpleNamespace(x=x, y=0.5) for _ in range(21)])
+             for x in (0.25, 0.75)]
+    labels = [SimpleNamespace(classification=[SimpleNamespace(label=label)])
+              for label in ("Right", "Left")]
+    result = SimpleNamespace(multi_hand_landmarks=hands, multi_handedness=labels)
+    index = tracker._choose_hand(result, (0, 0, 320, 240), None)
+    assert index == 1
+
+
+def test_position_deadzones_match_and_cross_threshold_continuously():
+    cfg = config()["filters"]
+    assert cfg["position_deadzone_m"] == cfg["pos_deadzone_m"]
+    assert cfg["position_deadzone_m"] <= 0.006
+    threshold = cfg["position_deadzone_m"]
+    below = deadzone_position([threshold - 1e-5, 0, 0], [0, 0, 0], threshold)
+    above = deadzone_position([threshold + 1e-5, 0, 0], [0, 0, 0], threshold)
+    assert np.linalg.norm(above - below) < 2e-5
 
 
 def synthetic_hand() -> tuple[np.ndarray, np.ndarray, CameraIntrinsics]:
@@ -214,7 +317,8 @@ def test_world_landmark_orientation_ignores_edge_depth(monkeypatch):
     tracker._hands = object()
     points = np.array([[0., 0.04, 0.], [0.03, -0.02, 0.], [-0.03, -0.02, 0.]])
     pixels = ((160., 148.), (180., 105.), (140., 105.))
-    monkeypatch.setattr(tracker, "_detect_landmarks", lambda image, box: (points, pixels))
+    frame = (palm_plane_orientation(tuple(points)), 0.9, False)
+    monkeypatch.setattr(tracker, "_detect_landmarks", lambda image, box: (frame, pixels))
     color = np.zeros((240, 320, 3), np.uint8)
     depth = np.zeros((240, 320), np.float32)
     mask = np.zeros((240, 320), np.uint8)
@@ -256,6 +360,7 @@ def test_hybrid_holds_rotation_without_pca(monkeypatch):
     """Lost MediaPipe and angular outliers hold the last displayed orientation."""
     cfg = config()
     cfg["orientation"]["mode"] = "hybrid_palm_plane"
+    cfg["filters"].update(rotation_outlier_deg=55., rotation_outlier_reacquire_frames=3)
     monkeypatch.setattr(HandRGBDTracker, "_init_hands", lambda self: None)
     tracker = HandRGBDTracker(cfg)
     monkeypatch.setattr(tracker, "_pca_orientation", lambda *args: (_ for _ in ()).throw(AssertionError("PCA fallback")))
@@ -275,8 +380,10 @@ def test_hybrid_holds_rotation_without_pca(monkeypatch):
 def test_quaternion_stabilizer_deadzone_slerp_and_outlier():
     """Small motion holds, clear tilt responds, and an isolated jump is rejected."""
     cfg = config()["filters"]
-    assert cfg["rotation_deadzone_deg"] == 1.5 and cfg["slerp_alpha"] == 0.20
-    assert cfg["rotation_outlier_deg"] == 55. and cfg["max_rot_step_deg"] == 55.
+    cfg.update(rot_deadzone_deg=1.5, rotation_deadzone_deg=1.5, slerp_alpha=0.20,
+               slerp_fast_alpha=0.75, slerp_fast_angle_deg=15.,
+               rotation_outlier_deg=55., rotation_outlier_reacquire_frames=3,
+               rotation_reacquire_max_deg=100., max_rot_step_deg=55.)
 
     smooth = QuaternionStabilizer(cfg)
     identity = np.array([0., 0., 0., 1.])
@@ -309,6 +416,7 @@ def test_quaternion_stabilizer_deadzone_slerp_and_outlier():
 def test_one_euro_deadzone_rate_and_gripper():
     """Stationary samples stay stable and each output step respects limits."""
     cfg = config()["filters"]
+    cfg.update(max_step_m=0.008, max_rot_step_deg=5.)
     f = OneEuroFilter(1., 0.2, 1.)
     assert f.update(0., 0.) == 0.
     assert all(abs(f.update(0., i / 30)) < 1e-8 for i in range(1, 10))

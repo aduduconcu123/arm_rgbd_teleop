@@ -12,7 +12,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .camera_depth import CameraIntrinsics
-from .filters import QuaternionStabilizer
+from .filters import QuaternionStabilizer, quaternion_angle, quaternion_slerp
 
 
 @dataclass
@@ -74,7 +74,9 @@ def _core_depth_samples(mask: np.ndarray, depth: np.ndarray, config: dict
     ys, xs = np.nonzero(core)
     minimum = int(config.get("palm_min_valid_pixels", 15))
     if len(xs) < minimum:
-        return None
+        ys, xs = np.nonzero(valid & (distances > 0))
+        if len(xs) < minimum:
+            return None
     zs = depth[ys, xs].astype(np.float32)
     median = np.median(zs)
     mad = np.median(np.abs(zs - median))
@@ -97,8 +99,14 @@ def palm_center(mask: np.ndarray, depth_m: np.ndarray, intr: CameraIntrinsics,
     mask_y, mask_x = np.nonzero(mask)
     x0, x1 = int(mask_x.min()), int(mask_x.max()) + 1
     y0, y1 = int(mask_y.min()), int(mask_y.max()) + 1
-    samples = _core_depth_samples(mask[y0:y1, x0:x1], depth_m[y0:y1, x0:x1],
-                                  core_config or {})
+    cached = None if debug is None else debug.get("precomputed")
+    if cached is None:
+        samples = _core_depth_samples(mask[y0:y1, x0:x1], depth_m[y0:y1, x0:x1],
+                                      core_config or {})
+    else:
+        x0, y0, samples = cached
+        y1 = y0 + samples[3].shape[0]
+        x1 = x0 + samples[3].shape[1]
     if samples is None:
         return None
     ys, xs, zs, distances, radius = samples
@@ -143,7 +151,7 @@ def gesture_features(mask: np.ndarray, radius: float, config: dict
             except cv2.error:
                 defects = None
             if defects is not None:
-                for start, end, far, depth_fixed in defects[:, 0, :]:
+                for start, end, far, depth_fixed in defects.reshape(-1, 4):
                     a, b, c = (contour[i, 0].astype(float) for i in (start, end, far))
                     va, vb = a - c, b - c
                     denom = np.linalg.norm(va) * np.linalg.norm(vb)
@@ -239,6 +247,52 @@ def landmark_depth(mask: np.ndarray, depth_m: np.ndarray, u: int, v: int,
     return palm_depth_m if abs(estimate - palm_depth_m) > max_delta_m else estimate
 
 
+def fuse_palm_orientation(world_points: np.ndarray, pixels_uv: np.ndarray,
+                          depth_m: np.ndarray, palm_mask: np.ndarray,
+                          palm_depth_m: float, intr: CameraIntrinsics,
+                          world_quat: np.ndarray, config: dict
+                          ) -> np.ndarray:
+    """Use consistent metric palm samples to gently correct a world-landmark frame."""
+    if (world_points.shape != (5, 3) or pixels_uv.shape != (5, 2) or
+            intr.fx <= 0 or intr.fy <= 0 or not np.all(np.isfinite(world_points)) or
+            not np.all(np.isfinite(pixels_uv))):
+        return world_quat
+    radius = int(config.get("landmark_depth_radius_px", 8))
+    max_delta = float(config.get("landmark_max_depth_delta_m", 0.08))
+    sampled_z = []
+    for uv in pixels_uv:
+        u, v = np.rint(uv).astype(int)
+        sampled_z.append(landmark_depth(palm_mask, depth_m, u, v,
+                                         palm_depth_m, radius, max_delta))
+    measured_ok = np.array([z is not None for z in sampled_z])
+    if np.count_nonzero(measured_ok) < int(config.get("fusion_min_landmarks", 4)):
+        return world_quat
+    observed_z = np.asarray([z for z in sampled_z if z is not None], dtype=np.float32)
+    if np.ptp(observed_z) > float(config.get("fusion_max_depth_spread_m", 0.08)):
+        return world_quat
+    # Missing knuckles inherit the measured palm depth plus MediaPipe's relative Z.
+    world_z_ref = float(np.median(world_points[measured_ok, 2]))
+    z = np.asarray([sample if sample is not None else
+                    palm_depth_m + float(world_points[i, 2]) - world_z_ref
+                    for i, sample in enumerate(sampled_z)], dtype=np.float32)
+    measured = np.column_stack(((pixels_uv[:, 0] - intr.ppx) * z / intr.fx,
+                                (pixels_uv[:, 1] - intr.ppy) * z / intr.fy, z)).astype(np.float32)
+    x = world_points - np.mean(world_points, axis=0)
+    y = measured - np.mean(measured, axis=0)
+    u, singular, vt = np.linalg.svd(x.T @ y)
+    if singular[1] < 1e-8:
+        return world_quat
+    correction = u @ np.diag([1.0, 1.0, np.linalg.det(u @ vt)]) @ vt
+    if not np.all(np.isfinite(correction)):
+        return world_quat
+    candidate = (Rotation.from_matrix(correction.T) * Rotation.from_quat(world_quat)).as_quat()
+    max_angle = np.deg2rad(float(config.get("fusion_max_angle_deg", 25.0)))
+    if quaternion_angle(candidate, world_quat) > max_angle:
+        return world_quat
+    return quaternion_slerp(world_quat, candidate,
+                            float(np.clip(config.get("fusion_alpha", 0.20), 0.0, 1.0)))
+
+
 class HandRGBDTracker:
     """Track one foreground hand and estimate its camera-frame six-DOF pose."""
 
@@ -256,6 +310,13 @@ class HandRGBDTracker:
         self._last_curl_ratio: float | None = None
         self._last_mp_frame: np.ndarray | None = None
         self._last_landmarks_uv: np.ndarray | None = None
+        self._pending_core: tuple[int, int, tuple] | None = None
+        self._last_palm_world_5: np.ndarray | None = None
+        self._roi_velocity_uv = np.zeros(2, dtype=np.float32)
+        self._roi_velocity_z = 0.0
+        self._velocity_center_uv: tuple[int, int] | None = None
+        self._velocity_depth_m: float | None = None
+        self._detection_gap_frames = 1
         self._roi_bbox: tuple[int, int, int, int] | None = None
         self._current_roi_box: tuple[int, int, int, int] | None = None
         self._current_tracking_mode = "SEARCH"
@@ -290,7 +351,7 @@ class HandRGBDTracker:
         try:
             import mediapipe as mp
             self._hands = mp.solutions.hands.Hands(
-                static_image_mode=False, max_num_hands=1,
+                static_image_mode=False, max_num_hands=int(self.config["segmentation"].get("max_num_hands", 1)),
                 model_complexity=0, min_detection_confidence=0.35,
                 min_tracking_confidence=0.35)
             if self.config["orientation"].get("landmark_async", True):
@@ -311,6 +372,13 @@ class HandRGBDTracker:
         self._last_curl_ratio = None
         self._last_mp_frame = None
         self._last_landmarks_uv = None
+        self._pending_core = None
+        self._last_palm_world_5 = None
+        self._roi_velocity_uv[:] = 0
+        self._roi_velocity_z = 0.0
+        self._velocity_center_uv = None
+        self._velocity_depth_m = None
+        self._detection_gap_frames = 1
         self._roi_bbox = None
         self._current_roi_box = None
         self._current_tracking_mode = "SEARCH"
@@ -346,6 +414,7 @@ class HandRGBDTracker:
             self._last_gripper = None
             self._last_gripper_close = None
             self._last_palm_landmarks = None
+            self._last_palm_world_5 = None
             self._prev_e_palm = None
             return
         self._prev_e_palm = Rotation.from_quat(frame[0]).as_matrix()[:, 2].astype(np.float32)
@@ -385,14 +454,16 @@ class HandRGBDTracker:
             self._last_gripper_close = 1.0 - self._last_gripper
         self._last_calib_pose = bool(frame[2] and not self._grip_closed)
 
-    def _handedness(self, result) -> str | None:
+    def _handedness(self, result, hand_index: int = 0) -> str | None:
         """Ignore isolated handedness changes while following one hand."""
         fixed = self.config["orientation"].get("target_hand")
         if fixed in ("Left", "Right"):
             return fixed
         if not getattr(result, "multi_handedness", None):
             return self._stable_handedness
-        classification = result.multi_handedness[0].classification[0]
+        if hand_index >= len(result.multi_handedness):
+            return self._stable_handedness
+        classification = result.multi_handedness[hand_index].classification[0]
         label = classification.label
         confidence = float(getattr(classification, "score", 1.0))
         if label not in ("Left", "Right") or confidence < float(
@@ -417,16 +488,72 @@ class HandRGBDTracker:
     def _miss_mediapipe(self, shape: tuple[int, int]) -> tuple[np.ndarray, None, None, None]:
         """Expand the next track crop before falling back to full-frame search."""
         self.lost_frames += 1
+        self._pending_core = None
+        self._last_landmarks_uv = None
         self.lock_misses = self.lost_frames
         if self.lost_frames > int(self.config["segmentation"].get("lock_reacquire_frames", 3)):
             self.previous_center_uv = None
             self.previous_depth_m = None
             self.previous_palm_radius_px = 0.0
             self._roi_bbox = None
+            self._roi_velocity_uv[:] = 0
+            self._roi_velocity_z = 0.0
+            self._velocity_center_uv = None
+            self._velocity_depth_m = None
+            self._detection_gap_frames = 1
         return np.zeros(shape, np.uint8), None, None, None
+
+    def _mp_rgb(self, image: np.ndarray) -> np.ndarray:
+        """Apply optional low-light contrast correction only when needed."""
+        cfg = self.config["segmentation"]
+        if cfg.get("low_light_clahe", False) and float(np.mean(image[::4, ::4])) < float(
+                cfg.get("low_light_threshold", 65)):
+            lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+            lab[:, :, 0] = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4)).apply(lab[:, :, 0])
+            image = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+        return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+    def _choose_hand(self, result, box: tuple[int, int, int, int],
+                     depth: np.ndarray | None) -> int | None:
+        """Prefer the configured hand, then continuity, then nearest valid depth."""
+        desired = self.config["orientation"].get("target_hand")
+        scored = []
+        for i, detected in enumerate(result.multi_hand_landmarks):
+            label = None
+            if getattr(result, "multi_handedness", None) and i < len(result.multi_handedness):
+                label = result.multi_handedness[i].classification[0].label
+            mid = detected.landmark[9]
+            u = int(np.clip(box[0] + mid.x * (box[2] - box[0]), 0, box[2] - 1))
+            v = int(np.clip(box[1] + mid.y * (box[3] - box[1]), 0, box[3] - 1))
+            patch = (depth[max(0, v - 5):v + 6, max(0, u - 5):u + 6]
+                     if depth is not None else np.empty(0, np.float32))
+            valid = patch[np.isfinite(patch) & (patch > 0)]
+            z = float(np.median(valid)) if valid.size else float("inf")
+            if self.previous_center_uv is None:
+                score = z
+            else:
+                score = float(np.hypot(u - self.previous_center_uv[0],
+                                       v - self.previous_center_uv[1]))
+                if self.previous_depth_m is not None and np.isfinite(z):
+                    score += 200.0 * abs(z - self.previous_depth_m)
+            scored.append((0 if desired is None or label == desired else 1, score, i))
+        best = min(scored)
+        return None if desired in ("Left", "Right") and best[0] != 0 else best[2]
+
+    @staticmethod
+    def _letterbox(image: np.ndarray, size: int) -> tuple[np.ndarray, float, int, int]:
+        h, w = image.shape[:2]
+        scale = min(size / w, size / h)
+        nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+        small = cv2.resize(image, (nw, nh), interpolation=cv2.INTER_AREA)
+        ox, oy = (size - nw) // 2, (size - nh) // 2
+        canvas = np.zeros((size, size, 3), dtype=np.uint8)
+        canvas[oy:oy + nh, ox:ox + nw] = small
+        return canvas, scale, ox, oy
 
     def _segment_mediapipe_depth(self, color: np.ndarray, depth: np.ndarray) -> tuple[np.ndarray, tuple[float, float] | None, np.ndarray, np.ndarray]:
         dc, cfg = self.config["depth"], self.config["segmentation"]
+        self._pending_core = None
         low, high = float(dc["z_min"]), float(dc["z_max"])
         if self._hands is None:
             return self._miss_mediapipe(depth.shape)
@@ -440,7 +567,9 @@ class HandRGBDTracker:
                                int(cfg.get("roi_max_px", 360))))
             side = min(int(round(side * float(cfg.get("roi_miss_expand", 1.25)) **
                                  self.lost_frames)), w, h)
-            cx, cy = self.previous_center_uv
+            lead = float(cfg.get("roi_velocity_damping", 0.65)) ** self.lost_frames
+            predicted = np.asarray(self.previous_center_uv, dtype=np.float32) + self._roi_velocity_uv * lead * (self.lost_frames + 1)
+            cx, cy = np.rint(predicted).astype(np.int32)
             x0 = int(np.clip(cx - side // 2, 0, w - side))
             y0 = int(np.clip(cy - side // 2, 0, h - side))
             box = (x0, y0, x0 + side, y0 + side)
@@ -449,21 +578,30 @@ class HandRGBDTracker:
                                   (size, size), interpolation=cv2.INTER_AREA)
             self._current_tracking_mode = "TRACK"
         else:
+            if self._current_tracking_mode != "SEARCH":
+                self._last_landmarks_uv = None
             box = (0, 0, w, h)
             mp_image = cv2.resize(color, (int(cfg.get("search_width", 320)),
                                           int(cfg.get("search_height", 240))),
                                   interpolation=cv2.INTER_AREA)
             self._current_tracking_mode = "SEARCH"
         self._current_roi_box = box
-        result = self._hands.process(cv2.cvtColor(mp_image, cv2.COLOR_BGR2RGB))
+        result = self._hands.process(self._mp_rgb(mp_image))
         if not result.multi_hand_landmarks:
             return self._miss_mediapipe(depth.shape)
-        hand = result.multi_hand_landmarks[0].landmark
+        hand_index = self._choose_hand(result, box, depth)
+        if hand_index is None:
+            return self._miss_mediapipe(depth.shape)
+        hand = result.multi_hand_landmarks[hand_index].landmark
         landmarks_uv = np.array([[(box[0] + point.x * (box[2] - box[0])),
                                   (box[1] + point.y * (box[3] - box[1]))]
                                  for point in hand], dtype=np.float32)
         landmarks_uv[:, 0] = np.clip(landmarks_uv[:, 0], 0, w - 1)
         landmarks_uv[:, 1] = np.clip(landmarks_uv[:, 1], 0, h - 1)
+        previous_uv = self._last_landmarks_uv
+        if previous_uv is not None and previous_uv.shape == landmarks_uv.shape and self.lost_frames == 0:
+            alpha = float(np.clip(cfg.get("landmark_2d_ema_alpha", 1.0), 0.0, 1.0))
+            landmarks_uv = (alpha * landmarks_uv + (1.0 - alpha) * previous_uv).astype(np.float32)
         palm_points = np.rint(landmarks_uv[[0, 1, 5, 9, 13, 17]]).astype(np.int32)
         x0 = int(np.clip(np.min(palm_points[:, 0]), 0, w - 1))
         x1 = int(np.clip(np.max(palm_points[:, 0]) + 1, x0 + 1, w))
@@ -476,8 +614,14 @@ class HandRGBDTracker:
         if core is None:
             return self._miss_mediapipe(depth.shape)
         core_depth = float(np.median(core[2]))
-        if (self.previous_depth_m is not None and
-                abs(core_depth - self.previous_depth_m) > float(cfg.get("max_depth_jump_m", 0.10))):
+        depth_jump = float(cfg.get("max_depth_jump_m", 0.10)) * min(
+            1.0 + float(cfg.get("depth_jump_miss_gain", 0.35)) * self.lost_frames,
+            float(cfg.get("depth_jump_max_scale", 2.0)))
+        predicted_depth = (self.previous_depth_m + self._roi_velocity_z *
+                           float(cfg.get("roi_velocity_damping", 0.65)) ** self.lost_frames *
+                           (self.lost_frames + 1)) if self.previous_depth_m is not None else None
+        if (predicted_depth is not None and
+                abs(core_depth - predicted_depth) > depth_jump):
             return self._miss_mediapipe(depth.shape)
         tol = float(cfg.get("palm_depth_tol_m", 0.045))
         cut_low, cut_high = max(low, core_depth - tol), min(high, core_depth + tol)
@@ -486,17 +630,20 @@ class HandRGBDTracker:
                       (depth_crop >= cut_low) & (depth_crop <= cut_high)).astype(np.uint8) * 255
         if np.count_nonzero(final_crop) < int(cfg.get("palm_min_valid_pixels", 15)):
             return self._miss_mediapipe(depth.shape)
-        curl_landmarks = (result.multi_hand_world_landmarks[0].landmark
-                          if result.multi_hand_world_landmarks else hand)
+        curl_landmarks = (result.multi_hand_world_landmarks[hand_index].landmark
+                          if result.multi_hand_world_landmarks and
+                          hand_index < len(result.multi_hand_world_landmarks) else hand)
         lm = np.array([[float(point.x), float(point.y), float(point.z)]
                        for point in curl_landmarks], dtype=np.float32)
         wrist_len = np.mean(np.linalg.norm(lm[[5, 9, 13, 17]] - lm[0], axis=1)) + 1e-6
         tip_len = np.mean(np.linalg.norm(lm[[8, 12, 16, 20]] - lm[0], axis=1))
-        frame = hand_frame(lm, self._handedness(result), self._prev_e_palm)
+        handedness = self._handedness(result, hand_index)
+        frame = hand_frame(lm, handedness, self._prev_e_palm)
         if frame is None:
             return self._miss_mediapipe(depth.shape)
         self._last_curl_ratio = float(tip_len / wrist_len)
         self._last_palm_landmarks = lm[[0, 5, 9, 17]].copy()
+        self._last_palm_world_5 = lm[[0, 5, 9, 13, 17]].copy()
         self._accept_hand_frame(frame)
         self._last_landmarks_uv = landmarks_uv
         self._roi_bbox = (int(np.min(landmarks_uv[:, 0])), int(np.min(landmarks_uv[:, 1])),
@@ -504,6 +651,8 @@ class HandRGBDTracker:
                           int(np.max(landmarks_uv[:, 1])) + 1)
         final_mask = np.zeros((h, w), np.uint8)
         final_mask[y0:y1, x0:x1] = final_crop
+        self._pending_core = (x0, y0, core)
+        self._detection_gap_frames = self.lost_frames + 1
         self.lost_frames = 0
         self.lock_misses = 0
         return final_mask, (cut_low, cut_high), None, None
@@ -522,10 +671,8 @@ class HandRGBDTracker:
         if cfg["mode"] == "depth_histogram":
             # First substantial peak near camera; isolated noisy bins are ignored.
             smooth = np.convolve(hist.astype(float), [0.25, 0.5, 0.25], "same")
-            minimum_peak = max(10., min(0.02 * smooth.max(), 0.25 * cfg["min_hand_area_px"]))
-            peaks = [i for i in range(1, bins - 1) if smooth[i] >= smooth[i - 1]
-                     and smooth[i] >= smooth[i + 1] and smooth[i] >= minimum_peak]
-            peak = peaks[0] if peaks else int(np.argmax(smooth))
+            support = np.flatnonzero(hist >= max(10, int(cfg["min_hand_area_px"]) // 2))
+            peak = int(support[0]) if support.size else int(np.argmax(smooth))
             cut_low = float(edges[max(0, peak - 1)])
             cut_high = min(high, float(edges[peak + 1]) + float(cfg["depth_window_m"]))
             candidate = valid & (depth >= cut_low) & (depth <= cut_high)
@@ -619,27 +766,33 @@ class HandRGBDTracker:
     def _detect_landmarks(self, color: np.ndarray, box: tuple[int, int, int, int]):
         """Detect in a padded mask ROI; retry the full image sparingly."""
         x0, y0, x1, y1 = box
-        crop = cv2.resize(color[y0:y1, x0:x1], (224, 224), interpolation=cv2.INTER_AREA)
-        result = self._hands.process(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+        size = int(self.config["orientation"].get("landmark_input_width", 224))
+        crop, scale, pad_x, pad_y = self._letterbox(color[y0:y1, x0:x1], size)
+        result = self._hands.process(self._mp_rgb(crop))
         self._mp_calls += 1
         use_full = not result.multi_hand_landmarks and self._mp_calls % 2 == 0
         if use_full:
-            small = cv2.resize(color, (224, 224), interpolation=cv2.INTER_AREA)
-            result = self._hands.process(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+            crop, scale, pad_x, pad_y = self._letterbox(color, size)
+            result = self._hands.process(self._mp_rgb(crop))
         if not result.multi_hand_landmarks:
             return None
-        hand = result.multi_hand_landmarks[0].landmark
-        frame_landmarks = (result.multi_hand_world_landmarks[0].landmark
-                           if result.multi_hand_world_landmarks else hand)
+        active_box = (0, 0, color.shape[1], color.shape[0]) if use_full else box
+        hand_index = self._choose_hand(result, active_box, None)
+        if hand_index is None:
+            return None
+        hand = result.multi_hand_landmarks[hand_index].landmark
+        frame_landmarks = (result.multi_hand_world_landmarks[hand_index].landmark
+                           if result.multi_hand_world_landmarks and
+                           hand_index < len(result.multi_hand_world_landmarks) else hand)
         lm = np.array([[point.x, point.y, point.z] for point in frame_landmarks], dtype=np.float32)
-        handedness = (result.multi_handedness[0].classification[0].label
-                      if getattr(result, "multi_handedness", None) else None)
+        handedness = (result.multi_handedness[hand_index].classification[0].label
+                      if getattr(result, "multi_handedness", None) and
+                      hand_index < len(result.multi_handedness) else None)
         frame = hand_frame(lm, handedness, self._prev_e_palm)
         ids = (0, 5, 17)
-        width, height = color.shape[1], color.shape[0]
-        sx, sy = (width, height) if use_full else (x1 - x0, y1 - y0)
         ox, oy = (0, 0) if use_full else (x0, y0)
-        pixels = tuple((ox + float(hand[i].x) * sx, oy + float(hand[i].y) * sy) for i in ids)
+        pixels = tuple((ox + (float(hand[i].x) * size - pad_x) / scale,
+                        oy + (float(hand[i].y) * size - pad_y) / scale) for i in ids)
         return frame, pixels
 
     def _landmark_orientation(self, color: np.ndarray, depth: np.ndarray, mask: np.ndarray,
@@ -741,6 +894,8 @@ class HandRGBDTracker:
             out.palm_landmarks = self._last_palm_landmarks.copy()
         out.area_px = int(np.count_nonzero(mask))
         core_debug = {"capture_mask": self.debug_overlay}
+        if self.config["segmentation"]["mode"] == "mediapipe_depth" and self._pending_core is not None:
+            core_debug["precomputed"] = self._pending_core
         center = palm_center(mask, depth_m, intr, self.previous_center_uv,
                              self._core_config, core_debug)
         out.valid_depth_pixels = core_debug.get("valid_pixels", 0)
@@ -750,6 +905,18 @@ class HandRGBDTracker:
             self.previous_center_uv = out.center_uv
             self.previous_depth_m = float(out.position_m[2])
             self.previous_palm_radius_px = out.palm_radius_px
+            if self.config["segmentation"]["mode"] == "mediapipe_depth":
+                if self._velocity_center_uv is not None and self.lost_frames == 0:
+                    delta_uv = (np.asarray(out.center_uv, dtype=np.float32) - np.asarray(
+                        self._velocity_center_uv, dtype=np.float32)) / self._detection_gap_frames
+                    self._roi_velocity_uv = (0.6 * self._roi_velocity_uv +
+                                            0.4 * np.clip(delta_uv, -80., 80.)).astype(np.float32)
+                if self._velocity_depth_m is not None and self.lost_frames == 0:
+                    delta_z = (float(out.position_m[2]) - self._velocity_depth_m) / self._detection_gap_frames
+                    self._roi_velocity_z = 0.6 * self._roi_velocity_z + 0.4 * float(
+                        np.clip(delta_z, -0.10, 0.10))
+                self._velocity_center_uv = out.center_uv
+                self._velocity_depth_m = float(out.position_m[2])
             (out.solidity, out.circularity, out.defect_count, out.defect_points,
              out.contour, out.hull, out.gesture_raw) = gesture_features(mask, out.palm_radius_px, self.config["gesture"])
         t_geometry = time.perf_counter()
@@ -760,6 +927,12 @@ class HandRGBDTracker:
             elif self.orientation_mode == "hybrid_palm_plane":
                 candidate = self._landmark_orientation(color_bgr, depth_m, mask,
                                                         float(out.position_m[2]), intr)
+                if (candidate is not None and self.config["segmentation"]["mode"] == "mediapipe_depth"
+                        and self._last_palm_world_5 is not None and out.landmarks_uv is not None):
+                    candidate = fuse_palm_orientation(
+                        self._last_palm_world_5, out.landmarks_uv[[0, 5, 9, 13, 17]],
+                        depth_m, mask, float(out.position_m[2]), intr, candidate,
+                        self.config["orientation"])
                 out.quaternion_xyzw = self.rotation_filter.update(candidate)
                 out.mp_ok = (candidate is not None and self.lost_frames == 0
                              and not self.rotation_filter.last_rejected)

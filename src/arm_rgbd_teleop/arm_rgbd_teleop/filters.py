@@ -36,9 +36,13 @@ def quaternion_slerp(a: np.ndarray, b: np.ndarray, fraction: float) -> np.ndarra
 
 
 def deadzone_position(candidate: np.ndarray, previous: np.ndarray, threshold_m: float) -> np.ndarray:
-    """Hold a position when its displacement is smaller than the threshold."""
+    """Apply a continuous radial deadzone without a threshold-sized jump."""
     candidate, previous = np.asarray(candidate, dtype=float), np.asarray(previous, dtype=float)
-    return previous.copy() if np.linalg.norm(candidate - previous) < threshold_m else candidate.copy()
+    delta = candidate - previous
+    distance = float(np.linalg.norm(delta))
+    if distance <= threshold_m:
+        return previous.copy()
+    return previous + delta * (1.0 - threshold_m / distance)
 
 
 def deadzone_rotation(candidate: np.ndarray, previous: np.ndarray, threshold_deg: float) -> np.ndarray:

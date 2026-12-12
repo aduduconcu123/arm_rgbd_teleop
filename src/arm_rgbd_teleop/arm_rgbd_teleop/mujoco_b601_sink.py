@@ -83,6 +83,8 @@ class MujocoB601Sink(RobotCommandSink):
         self.ik_config = _raw.get("ik", {})
         self.last_arm_goal = self.home_qpos.copy()
         self.last_gripper = "OPEN"
+        self._telemetry_qpos = self.home_qpos.copy()
+        self._telemetry_ctrl = np.zeros(self.model.nu, dtype=float)
         if not self._headless:
             self._sim_thread = threading.Thread(target=self._sim_loop, name="mujoco_sim", daemon=True)
             self._sim_thread.start()
@@ -251,6 +253,8 @@ class MujocoB601Sink(RobotCommandSink):
                 self.data.ctrl[actuator] = ctrl
             mujoco.mj_step(self.model, self.data)
         with self._state_lock:
+            self._telemetry_qpos = self.data.qpos[self.arm_qpos].copy()
+            self._telemetry_ctrl = self.data.ctrl.copy()
             self._cached_tcp_pos = self.data.site_xpos[self.site_id].copy()
             self._cached_tcp_quat = Rotation.from_matrix(
                 self.data.site_xmat[self.site_id].reshape(3, 3)).as_quat()
@@ -258,6 +262,11 @@ class MujocoB601Sink(RobotCommandSink):
                 and self.viewer.is_running() and now - self._last_sync >= 0.05):
             self.viewer.sync()
             self._last_sync = now
+
+    def telemetry_snapshot(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return a thread-safe copy of arm joint positions and actuator controls."""
+        with self._state_lock:
+            return self._telemetry_qpos.copy(), self._telemetry_ctrl.copy()
 
     def _sim_loop(self) -> None:
         """Advance the viewer simulation independently of incoming commands."""

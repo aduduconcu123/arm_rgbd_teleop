@@ -158,26 +158,59 @@ def draw_metrics(obs: HandObservation, mapper: TeleopMapper, fps: float) -> np.n
     return panel
 
 
-CSV_FIELDS = ["timestamp", "raw_hole_ratio", "filtered_hole_ratio",
+CSV_FIELDS = ["timestamp", "frame_id", "raw_hole_ratio", "filtered_hole_ratio",
               "hand_x_m", "hand_y_m", "hand_z_m",
+              "hand_qx", "hand_qy", "hand_qz", "hand_qw",
               "raw_target_x_m", "raw_target_y_m", "raw_target_z_m",
               "filtered_target_x_m", "filtered_target_y_m", "filtered_target_z_m",
+              "target_qx", "target_qy", "target_qz", "target_qw",
+              "wrist_pitch_delta_rad", "wrist_roll_delta_rad", "gripper_close",
               "solidity", "defect_count", "gripper_state",
-              "state", "segmentation_ms", "geometry_ms", "orientation_ms", "total_ms"]
+              "state", "tracking_mode", "mp_ok", "hand_lost",
+              "segmentation_ms", "geometry_ms", "orientation_ms", "total_ms"]
 
 
 def log_row(writer: csv.DictWriter, timestamp: float, raw: np.ndarray, filtered: np.ndarray,
-            obs: HandObservation, mapper: TeleopMapper, total_ms: float) -> None:
-    """Write raw/filtered target positions in the same robot coordinate frame."""
+            obs: HandObservation, mapper: TeleopMapper, total_ms: float,
+            frame_id: int | None = None, sink=None) -> None:
+    """Write hand, target, and optional MuJoCo joint telemetry in one row."""
     p = obs.position_m if obs.position_m is not None else (None, None, None)
+    hand_q = obs.quaternion_xyzw if obs.quaternion_xyzw is not None else (None,) * 4
     raw_target = (mapper.last_raw_target_position_m if mapper.last_raw_target_position_m is not None
                   else (None, None, None))
-    q = mapper.last_target.position_m if mapper.last_target is not None else (None, None, None)
+    target = mapper.last_target
+    q = target.position_m if target is not None else (None, None, None)
+    target_q = target.quaternion_xyzw if target is not None else (None,) * 4
     timings = obs.timings_ms or {}
-    writer.writerow(dict(zip(CSV_FIELDS, [timestamp, float(np.mean(raw == 0)), float(np.mean(filtered == 0)),
-                                          *p, *raw_target, *q, obs.solidity, obs.defect_count, mapper.gripper.state,
-                                          mapper.state.value, timings.get("segmentation"), timings.get("geometry"),
-                                          timings.get("orientation"), total_ms])))
+    row = dict(zip(CSV_FIELDS, [timestamp, frame_id, float(np.mean(raw == 0)),
+                                float(np.mean(filtered == 0)), *p, *hand_q, *raw_target, *q,
+                                *target_q,
+                                target.wrist_pitch_delta if target is not None else None,
+                                target.wrist_roll_delta if target is not None else None,
+                                target.gripper_close if target is not None else obs.gripper_close,
+                                obs.solidity, obs.defect_count, mapper.gripper.state,
+                                mapper.state.value, obs.tracking_mode, int(obs.mp_ok),
+                                int(mapper.hand_lost), timings.get("segmentation"),
+                                timings.get("geometry"), timings.get("orientation"), total_ms]))
+    if sink is not None and hasattr(sink, "telemetry_snapshot"):
+        qpos, ctrl = sink.telemetry_snapshot()
+        for index, value in enumerate(qpos):
+            row[f"arm_qpos_{index}"] = float(value)
+        for index, value in enumerate(getattr(sink, "last_arm_goal", ())):
+            row[f"arm_goal_{index}"] = float(value)
+        for index, value in enumerate(ctrl):
+            row[f"ctrl_{index}"] = float(value)
+    writer.writerow(row)
+
+
+def telemetry_fields(sink) -> list[str]:
+    """Append stable MuJoCo fields while retaining CSV compatibility without MuJoCo."""
+    fields = list(CSV_FIELDS)
+    if sink is not None and hasattr(sink, "model"):
+        fields += [f"arm_qpos_{i}" for i in range(6)]
+        fields += [f"arm_goal_{i}" for i in range(6)]
+        fields += [f"ctrl_{i}" for i in range(int(sink.model.nu))]
+    return fields
 
 
 def main() -> None:
@@ -185,6 +218,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=WORKSPACE / "config" / "hand_teleop.yaml")
     parser.add_argument("--sim-mujoco", action="store_true", help="Open the B601-RS MuJoCo viewer")
+    parser.add_argument("--record-telemetry", action="store_true",
+                        help="Start a CSV log immediately, including MuJoCo qpos/ctrl when enabled")
     args = parser.parse_args()
     with args.config.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
@@ -199,6 +234,7 @@ def main() -> None:
                              wrist_bind_joints=tuple(sim.get("wrist_bind_joints", [4, 5])))
     mapper = TeleopMapper(config, sink=sink)
     writer = None
+    active_fields = telemetry_fields(sink)
     previous_time = time.perf_counter()
     fps = 0.
     last_draw = -float("inf")
@@ -206,6 +242,20 @@ def main() -> None:
     try:
         camera = RealSenseDepthCamera(config["camera"], config["depth"])
         tracker = HandRGBDTracker(config)
+        if args.record_telemetry:
+            log_dir = WORKSPACE / "logs"
+            log_dir.mkdir(exist_ok=True)
+            log_file = (log_dir / f"hand_telemetry_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv").open(
+                "w", newline="", encoding="utf-8")
+            writer = csv.DictWriter(log_file, fieldnames=active_fields)
+            writer.writeheader()
+            if sink is not None:
+                metadata_path = Path(log_file.name).with_suffix(".joints.txt")
+                metadata_path.write_text(
+                    "arm_joint_names=" + repr(sink.arm_joint_names) + "\n" +
+                    "gripper_joint_names=" + repr(sink.gripper_joint_names) + "\n" +
+                    "gripper_actuator_names=" + repr(sink.gripper_actuator_names) + "\n",
+                    encoding="utf-8")
         while True:
             started = time.perf_counter()
             color, raw, filtered, intr = camera.get_frames()
@@ -217,7 +267,9 @@ def main() -> None:
             fps = 0.9 * fps + 0.1 / max(1e-4, frame_time - previous_time)
             previous_time = frame_time
             if writer is not None:
-                log_row(writer, started, raw, filtered, obs, mapper, (frame_time - started) * 1000)
+                log_row(writer, started, raw, filtered, obs, mapper,
+                        (frame_time - started) * 1000, camera.last_frame_id, sink)
+                log_file.flush()
             if frame_time - last_draw >= 1 / 15:
                 rgb = draw_rgb(color, obs, intr,
                                config["orientation"].get("axis_display_length_px", 55),
@@ -269,8 +321,14 @@ def main() -> None:
                     log_dir = WORKSPACE / "logs"
                     log_dir.mkdir(exist_ok=True)
                     log_file = (log_dir / f"hand_teleop_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv").open("w", newline="", encoding="utf-8")
-                    writer = csv.DictWriter(log_file, fieldnames=CSV_FIELDS)
+                    writer = csv.DictWriter(log_file, fieldnames=active_fields)
                     writer.writeheader()
+                    if sink is not None:
+                        Path(log_file.name).with_suffix(".joints.txt").write_text(
+                            "arm_joint_names=" + repr(sink.arm_joint_names) + "\n" +
+                            "gripper_joint_names=" + repr(sink.gripper_joint_names) + "\n" +
+                            "gripper_actuator_names=" + repr(sink.gripper_actuator_names) + "\n",
+                            encoding="utf-8")
     finally:
         if log_file is not None:
             log_file.close()
