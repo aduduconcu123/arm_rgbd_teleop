@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from concurrent.futures import Future, ThreadPoolExecutor
 import math
@@ -21,6 +22,7 @@ class HandObservation:
 
     mask: np.ndarray
     position_m: np.ndarray | None = None
+    raw_position_m: np.ndarray | None = None
     quaternion_xyzw: np.ndarray | None = None
     center_uv: tuple[int, int] | None = None
     palm_radius_px: float = 0.
@@ -48,6 +50,19 @@ class HandObservation:
     landmarks_uv: np.ndarray | None = None
     palm_core_roi: tuple[int, int, np.ndarray] | None = None
     valid_depth_pixels: int = 0
+    jaw_thumb_uv: tuple[float, float] | None = None
+    jaw_fingers_uv: tuple[float, float] | None = None
+    jaw_roll_rad: float | None = None
+    claw_ratio: float | None = None
+    sphere_ratio: float | None = None
+    sphere_center_uv: tuple[float, float] | None = None
+    sphere_radius_px: float | None = None
+    wrist_pitch_3d_rad: float | None = None
+    wrist_roll_3d_rad: float | None = None
+    anchor_uv: tuple[float, float] | None = None
+    depth_status: str = ""
+    raw_depth_m: float | None = None
+    gripper_filter_state: str = ""
 
 
 def deproject(u: int, v: int, z: float, intr: CameraIntrinsics) -> np.ndarray:
@@ -117,7 +132,8 @@ def palm_center(mask: np.ndarray, depth_m: np.ndarray, intr: CameraIntrinsics,
     xs, ys = xs + x0, ys + y0
     u = float(np.sum(weights * xs) / weight_sum)
     v = float(np.sum(weights * ys) / weight_sum)
-    z = float(np.median(zs))
+    percentile = float(np.clip((core_config or {}).get("depth_percentile", 50.0), 0.0, 100.0))
+    z = float(np.percentile(zs, percentile))
     x_m = (u - intr.ppx) * z / intr.fx
     y_m = (v - intr.ppy) * z / intr.fy
     if debug is not None:
@@ -191,41 +207,95 @@ def palm_plane_orientation(points: tuple[np.ndarray, np.ndarray, np.ndarray],
     return Rotation.from_matrix(np.column_stack((x, y, z))).as_quat()
 
 
-def hand_frame(landmarks: np.ndarray, handedness: str | None,
-               previous_palm: np.ndarray | None = None
-               ) -> tuple[np.ndarray, float, bool] | None:
-    """Build a rigid palm frame and a 3D finger-bend cosine."""
+def compute_bounding_sphere_ratio(landmarks: np.ndarray) -> tuple[float, float, float] | None:
+    """Compute scale-invariant fingertip bounding-sphere ratio R_sphere / L_palm in 3D."""
     lm = np.asarray(landmarks, dtype=np.float32)
     if lm.shape != (21, 3) or not np.all(np.isfinite(lm)):
         return None
-    up = np.mean(lm[[5, 9, 13, 17]], axis=0) - lm[0]
-    across = (lm[5] + lm[9]) - (lm[13] + lm[17])
-    palm = np.cross(up, across)
-    up_len, palm_len = np.linalg.norm(up), np.linalg.norm(palm)
-    if up_len < 1e-7 or palm_len < 1e-7:
+    p_palm = np.mean(lm[[0, 5, 9, 13, 17]], axis=0)
+    l_palm = float(np.mean(np.linalg.norm(lm[[5, 9, 13, 17]] - lm[0], axis=1)))
+    if l_palm < 1e-6:
         return None
-    up /= up_len
-    palm /= palm_len
-    # MediaPipe handedness labels assume a mirrored input image.
-    if previous_palm is None and handedness == "Right":
-        palm = -palm
-    elif previous_palm is not None and np.dot(palm, previous_palm) < 0.0:
-        palm = -palm
-    side = np.cross(palm, up)
-    side_len = np.linalg.norm(side)
+    tip_dists = np.linalg.norm(lm[[4, 8, 12, 16, 20]] - p_palm, axis=1)
+    r_sphere = float(np.mean(tip_dists))
+    sphere_ratio = r_sphere / max(l_palm, 1e-6)
+    return float(sphere_ratio), float(r_sphere), float(l_palm)
+
+
+def compute_wrist_pitch_roll_3d(
+    landmarks: np.ndarray, handedness: str | None = None
+) -> tuple[float, float] | None:
+    """Compute decoupled 3D wrist pitch (J4) and pitch-compensated roll (J6) from rigid palm skeleton.
+
+    MediaPipe camera frame (+X right, +Y down, +Z into scene away from camera):
+      - Horizontal pointing at camera: v_fwd = (0, 0, -1) -> pitch = 0 rad
+      - Wrist pitched up (palm faces camera, fingers up): v_fwd = (0, -1, 0) -> pitch = +pi/2
+      - Wrist pitched down (back of hand faces camera, fingers down): v_fwd = (0, +1, 0) -> pitch = -pi/2
+    """
+    lm = np.asarray(landmarks, dtype=np.float32)
+    if lm.shape != (21, 3) or not np.all(np.isfinite(lm)):
+        return None
+    v_fwd = np.mean(lm[[5, 9, 13, 17]], axis=0) - lm[0]
+    fwd_norm = float(np.linalg.norm(v_fwd))
+    if fwd_norm < 1e-6:
+        return None
+    v_fwd = v_fwd / fwd_norm
+    pitch_rad = math.atan2(-float(v_fwd[1]), -float(v_fwd[2]))
+
+    v_side = lm[5] - lm[17]
+    side_norm = float(np.linalg.norm(v_side))
+    if side_norm < 1e-6:
+        return None
+    v_side /= side_norm
+    if handedness == "Left":
+        v_side = -v_side
+    c, s = math.cos(pitch_rad), math.sin(pitch_rad)
+    side_y = c * float(v_side[1]) - s * float(v_side[2])
+    roll_rad = math.atan2(side_y, float(v_side[0]))
+    return float(pitch_rad), float(roll_rad)
+
+
+def hand_frame(landmarks: np.ndarray, handedness: str | None = None,
+               previous_palm: np.ndarray | None = None
+               ) -> tuple[np.ndarray, bool, float] | None:
+    """Measure palm orientation and relative claw aperture in 3D."""
+    lm = np.asarray(landmarks, dtype=np.float32)
+    if lm.shape != (21, 3) or not np.all(np.isfinite(lm)):
+        return None
+    x_fwd = np.mean(lm[[5, 9, 13, 17]], axis=0) - lm[0]
+    x_len = np.linalg.norm(x_fwd)
+    if x_len < 1e-7:
+        return None
+    x_fwd /= x_len
+    v_thumb_side = lm[5] - lm[17]
+    v_thumb_side -= np.dot(v_thumb_side, x_fwd) * x_fwd
+    side_len = np.linalg.norm(v_thumb_side)
     if side_len < 1e-7:
         return None
-    side /= side_len
-    palm = np.cross(up, side)
-    palm /= np.linalg.norm(palm)
-    rotation = np.column_stack((up, side, palm)).astype(np.float32)
-    v1 = lm[[6, 10, 14, 18]] - lm[[5, 9, 13, 17]]
-    v2 = lm[[8, 12, 16, 20]] - lm[[6, 10, 14, 18]]
-    v1 /= np.linalg.norm(v1, axis=1)[:, None] + np.float32(1e-6)
-    v2 /= np.linalg.norm(v2, axis=1)[:, None] + np.float32(1e-6)
-    curl_cos = float(np.mean(np.sum(v1 * v2, axis=1)))
-    calib_pose = bool(up[1] < -0.75 and palm[2] < -0.5)
-    return Rotation.from_matrix(rotation).as_quat(), curl_cos, calib_pose
+    v_thumb_side /= side_len
+    z_back = np.cross(x_fwd, v_thumb_side)
+    z_len = np.linalg.norm(z_back)
+    if z_len < 1e-7:
+        return None
+    z_back /= z_len
+    if handedness == "Left":
+        z_back = -z_back
+    if previous_palm is not None:
+        previous_z = np.asarray(previous_palm, dtype=np.float32)
+        if previous_z.shape != (3,):
+            previous_z = Rotation.from_quat(previous_z).as_matrix()[:, 2]
+        if np.dot(z_back, previous_z) < 0.0:
+            z_back = -z_back
+    y_thumb = np.cross(z_back, x_fwd)
+    y_thumb /= np.linalg.norm(y_thumb)
+    z_back = np.cross(x_fwd, y_thumb)
+    z_back /= np.linalg.norm(z_back)
+    rotation = np.column_stack((x_fwd, y_thumb, z_back)).astype(np.float32)
+    calib_pose = bool(x_fwd[2] < -0.75 and abs(x_fwd[1]) < 0.35)
+    palm_scale = max(float(np.linalg.norm(lm[9] - lm[0])), 1e-4)
+    d_3d = min(float(np.linalg.norm(lm[4] - lm[8])),
+               float(np.linalg.norm(lm[4] - lm[12]))) / palm_scale
+    return Rotation.from_matrix(rotation).as_quat(), calib_pose, float(d_3d)
 
 
 def landmark_depth(mask: np.ndarray, depth_m: np.ndarray, u: int, v: int,
@@ -307,9 +377,19 @@ class HandRGBDTracker:
         self._landmarks: tuple[tuple[float, float], ...] | None = None
         self._last_mp_points: np.ndarray | None = None
         self._mp_cache_age: int = 0
-        self._last_curl_ratio: float | None = None
         self._last_mp_frame: np.ndarray | None = None
         self._last_landmarks_uv: np.ndarray | None = None
+        self._last_world_landmarks: np.ndarray | None = None
+        self._blend_landmarks_uv: np.ndarray | None = None
+        self._blend_world_landmarks: np.ndarray | None = None
+        self._blend_position_m: np.ndarray | None = None
+        self._reacquire_blend_remaining = 0
+        self._reacquire_pos_blend_remaining = 0
+        self._had_track_loss = False
+        med_win = max(1, int(config["segmentation"].get("position_median_window", 5)))
+        self._position_median_buf: deque[np.ndarray] = deque(maxlen=med_win)
+        self._gripper_open_buf: deque[float] = deque(maxlen=7)
+        self._last_jaw_roll_rad: float | None = None
         self._pending_core: tuple[int, int, tuple] | None = None
         self._last_palm_world_5: np.ndarray | None = None
         self._roi_velocity_uv = np.zeros(2, dtype=np.float32)
@@ -331,14 +411,36 @@ class HandRGBDTracker:
         self._prev_e_palm: np.ndarray | None = None
         self._last_gripper: float | None = None
         self._last_gripper_close: float | None = None
+        self._last_claw_ratio: float | None = None
+        self._last_sphere_ratio: float | None = None
+        self._last_wrist_pitch_3d: float | None = None
+        self._last_wrist_roll_3d: float | None = None
+        self._last_pitch_angle: float | None = None
+        self._last_roll_angle: float | None = None
+        self._pitch_glitch_frames = 0
+        self._roll_glitch_frames = 0
+        self._pitch_angle_buf: deque[float] = deque(maxlen=5)
+        self._roll_angle_buf: deque[float] = deque(maxlen=5)
+        self._pitch_filtered: float | None = None
+        self._roll_filtered: float | None = None
         self._last_palm_landmarks: np.ndarray | None = None
         self._grip_closed = False
+        self._grip_latched = False
+        self._grip_release_count = 0
+        self._gripper_filter_state = "LOCKED"
+        self._gripper_settle_since: float | None = None
+        self._gripper_last_update_t: float | None = None
         self._last_calib_pose = False
-        self._last_valid_pose: tuple[np.ndarray, np.ndarray, float, str,
-                                     tuple[int, int] | None, float, np.ndarray | None] | None = None
+        self._last_valid_pose: tuple | None = None
         self._last_valid_time: float | None = None
         self.previous_center_uv: tuple[int, int] | None = None
         self.previous_depth_m: float | None = None
+        self._pending_anchor: tuple[float, float, float, int, str] | None = None
+        self._depth_glitch_frames = 0
+        self._anchor_uv: tuple[float, float] | None = None
+        self._depth_status = ""
+        self._raw_depth_last: float | None = None
+        self._filtered_depth_last: float | None = None
         self.previous_palm_radius_px = 0.
         self.lock_misses = 0
         self._landmark_depth_offsets_m: list[float | None] = [None, None, None]
@@ -369,9 +471,17 @@ class HandRGBDTracker:
         self._landmarks = None
         self._last_mp_points = None
         self._mp_cache_age = 0
-        self._last_curl_ratio = None
         self._last_mp_frame = None
         self._last_landmarks_uv = None
+        self._last_world_landmarks = None
+        self._blend_landmarks_uv = None
+        self._blend_world_landmarks = None
+        self._blend_position_m = None
+        self._reacquire_blend_remaining = 0
+        self._reacquire_pos_blend_remaining = 0
+        self._had_track_loss = False
+        self._position_median_buf.clear()
+        self._last_jaw_roll_rad = None
         self._pending_core = None
         self._last_palm_world_5 = None
         self._roi_velocity_uv[:] = 0
@@ -389,12 +499,36 @@ class HandRGBDTracker:
         self._prev_e_palm = None
         self._last_gripper = None
         self._last_gripper_close = None
+        self._last_claw_ratio = None
+        self._last_sphere_ratio = None
+        self._last_wrist_pitch_3d = None
+        self._last_wrist_roll_3d = None
+        self._last_pitch_angle = None
+        self._last_roll_angle = None
+        self._pitch_glitch_frames = 0
+        self._roll_glitch_frames = 0
+        self._pitch_angle_buf.clear()
+        self._roll_angle_buf.clear()
+        self._pitch_filtered = None
+        self._roll_filtered = None
         self._last_palm_landmarks = None
         self._grip_closed = False
+        self._grip_latched = False
+        self._grip_release_count = 0
+        self._gripper_open_buf.clear()
+        self._gripper_filter_state = "LOCKED"
+        self._gripper_settle_since = None
+        self._gripper_last_update_t = None
         self._last_calib_pose = False
         self._last_valid_pose = None
         self._last_valid_time = None
         self._landmark_depth_offsets_m = [None, None, None]
+        self._pending_anchor = None
+        self._depth_glitch_frames = 0
+        self._anchor_uv = None
+        self._depth_status = ""
+        self._raw_depth_last = None
+        self._filtered_depth_last = None
         if mode == "hybrid_palm_plane" and self._hands is None:
             self._init_hands()
 
@@ -407,52 +541,280 @@ class HandRGBDTracker:
             self._hands.close()
             self._hands = None
 
-    def _accept_hand_frame(self, frame: tuple[np.ndarray, float, bool] | None) -> None:
+    def reset(self) -> None:
+        """Clear tracking, landmark, and orientation history."""
+        self.previous_rotation = None
+        self.rotation_filter.reset()
+        self._landmarks = None
+        self._last_mp_points = None
+        self._mp_cache_age = 0
+        self._last_mp_frame = None
+        self._last_landmarks_uv = None
+        self._last_world_landmarks = None
+        self._blend_landmarks_uv = None
+        self._blend_world_landmarks = None
+        self._blend_position_m = None
+        self._reacquire_blend_remaining = 0
+        self._reacquire_pos_blend_remaining = 0
+        self._had_track_loss = False
+        self._position_median_buf.clear()
+        self._last_jaw_roll_rad = None
+        self._pending_core = None
+        self._last_palm_world_5 = None
+        self._roi_velocity_uv[:] = 0
+        self._roi_velocity_z = 0.0
+        self._velocity_center_uv = None
+        self._velocity_depth_m = None
+        self._detection_gap_frames = 1
+        self._roi_bbox = None
+        self._current_roi_box = None
+        self._current_tracking_mode = "SEARCH"
+        self.lost_frames = 0
+        self._stable_handedness = None
+        self._handedness_candidate = None
+        self._handedness_votes = 0
+        self._prev_e_palm = None
+        self._last_gripper = None
+        self._last_gripper_close = None
+        self._last_claw_ratio = None
+        self._last_sphere_ratio = None
+        self._last_wrist_pitch_3d = None
+        self._last_wrist_roll_3d = None
+        self._last_pitch_angle = None
+        self._last_roll_angle = None
+        self._pitch_glitch_frames = 0
+        self._roll_glitch_frames = 0
+        self._pitch_angle_buf.clear()
+        self._roll_angle_buf.clear()
+        self._pitch_filtered = None
+        self._roll_filtered = None
+        self._last_palm_landmarks = None
+        self._grip_closed = False
+        self._grip_latched = False
+        self._grip_release_count = 0
+        self._gripper_open_buf.clear()
+        self._gripper_filter_state = "LOCKED"
+        self._gripper_settle_since = None
+        self._gripper_last_update_t = None
+        self._last_calib_pose = False
+        self._last_valid_pose = None
+        self._last_valid_time = None
+        self.previous_center_uv = None
+        self.previous_depth_m = None
+        self.previous_palm_radius_px = 0.
+        self.lock_misses = 0
+        self._landmark_depth_offsets_m = [None, None, None]
+
+    def _accept_hand_frame(self, frame: tuple[np.ndarray, bool, float] | None,
+                           landmarks_uv: np.ndarray | None = None,
+                           world_landmarks: np.ndarray | None = None,
+                           handedness: str | None = None) -> None:
         self._last_mp_frame = None if frame is None else frame[0]
         self._last_calib_pose = False
         if frame is None:
             self._last_gripper = None
             self._last_gripper_close = None
+            self._last_claw_ratio = None
+            self._last_sphere_ratio = None
+            self._last_wrist_pitch_3d = None
+            self._last_wrist_roll_3d = None
             self._last_palm_landmarks = None
             self._last_palm_world_5 = None
+            self._last_world_landmarks = None
             self._prev_e_palm = None
+            self._grip_closed = False
+            self._grip_latched = False
+            self._grip_release_count = 0
+            self._gripper_filter_state = "LOCKED"
+            self._gripper_settle_since = None
+            self._gripper_last_update_t = None
             return
-        self._prev_e_palm = Rotation.from_quat(frame[0]).as_matrix()[:, 2].astype(np.float32)
-        _, curl_cos, _ = frame
-        gesture = self.config["gesture"]
-        if gesture.get("continuous_gripper", False):
-            metric = 1.0 - curl_cos
-            open_thresh = float(gesture.get("grip_open_threshold", 0.20))
-            close_thresh = float(gesture.get("grip_close_threshold", 0.80))
-            curl_close = float(np.clip((metric - open_thresh) /
-                                       max(close_thresh - open_thresh, 1e-3), 0.0, 1.0))
-            raw_close = curl_close
-            if self._last_curl_ratio is not None:
-                extension_close = float(np.clip(
-                    (float(gesture.get("grip_extension_open_ratio", 1.75)) - self._last_curl_ratio) /
-                    max(float(gesture.get("grip_extension_open_ratio", 1.75)) -
-                        float(gesture.get("grip_extension_close_ratio", 1.15)), 1e-3), 0.0, 1.0))
-                curl_weight = float(gesture.get("grip_curl_weight", 0.65))
-                raw_close = curl_weight * curl_close + (1.0 - curl_weight) * extension_close
-            previous = self._last_gripper_close
-            alpha = float(gesture.get("grip_ema_alpha", 0.30))
-            close = raw_close if previous is None else alpha * raw_close + (1.0 - alpha) * previous
-            deadzone = float(gesture.get("grip_deadzone", 0.02))
-            self._last_gripper_close = 0.0 if close <= deadzone else (1.0 if close >= 1.0 - deadzone else close)
+        rot = Rotation.from_quat(frame[0]).as_matrix()
+        self._prev_e_palm = rot[:, 2].astype(np.float32)
+        up_y = float(rot[1, 0])
+        calib_pose, d_3d = (frame[1], float(frame[2])) if len(frame) == 3 else (frame[2], float(frame[3]))
+
+        if world_landmarks is not None:
+            pr = compute_wrist_pitch_roll_3d(world_landmarks, handedness)
+            if pr is not None:
+                self._last_wrist_pitch_3d, self._last_wrist_roll_3d = self._stabilize_wrist_angles(*pr)
+
+        gripper_cfg = self.config.get("gripper", {})
+        gesture = self.config.get("gesture", {})
+        grip_mode = str(gripper_cfg.get("mode", gesture.get("mode", "bounding_sphere"))).lower()
+        sphere_info = (
+            compute_bounding_sphere_ratio(world_landmarks)
+            if (grip_mode == "bounding_sphere" and world_landmarks is not None)
+            else None
+        )
+        self._last_sphere_ratio = sphere_info[0] if sphere_info is not None else None
+
+        if grip_mode == "bounding_sphere" and sphere_info is not None:
+            sphere_ratio = sphere_info[0]
+            closed_r = float(gripper_cfg.get("sphere_closed_ratio", 0.72))
+            open_r = float(gripper_cfg.get("sphere_open_ratio", 1.55))
+            ema_alpha = float(np.clip(gripper_cfg.get("ema_alpha", 0.25), 0.05, 1.0))
+            deadzone = float(max(0.0, gripper_cfg.get("deadzone", 0.03)))
+            sphere_open = float(np.clip((sphere_ratio - closed_r) / max(open_r - closed_r, 1e-3), 0.0, 1.0))
+            curl_open = None
+            if world_landmarks is not None and np.asarray(world_landmarks).shape == (21, 3):
+                lm = np.asarray(world_landmarks, dtype=np.float32)
+                cosines = []
+                for mcp, pip, tip in ((5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20)):
+                    a = lm[pip] - lm[mcp]
+                    b = lm[tip] - lm[pip]
+                    cosines.append(float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-6)))
+                curl_cos = float(np.mean(cosines))
+                curl_lo = float(gripper_cfg.get("curl_closed_cos", -0.15))
+                curl_hi = float(gripper_cfg.get("curl_open_cos", 0.80))
+                curl_open = float(np.clip((curl_cos - curl_lo) / max(curl_hi - curl_lo, 1e-3), 0.0, 1.0))
+            sphere_weight = float(np.clip(gripper_cfg.get("sphere_weight", 0.45), 0.0, 1.0))
+            raw_open = sphere_open if curl_open is None else float(
+                np.clip(sphere_weight * sphere_open + (1.0 - sphere_weight) * curl_open, 0.0, 1.0))
+            if sphere_open <= 0.01:
+                raw_open = 0.0
+            elif sphere_open >= 0.99 and (curl_open is None or curl_open >= 0.99):
+                raw_open = 1.0
+            endpoint_open = raw_open
+            self._gripper_open_buf.append(raw_open)
+            raw_open = float(np.median(np.asarray(self._gripper_open_buf, dtype=np.float32)))
+            if endpoint_open <= 0.01:
+                raw_open = 0.0
+            elif endpoint_open >= 0.99:
+                raw_open = 1.0
+            prev_open = self._last_gripper
+            now = time.monotonic()
+            if prev_open is None:
+                open_val = raw_open
+                self._gripper_filter_state = "LOCKED"
+            else:
+                candidate = ema_alpha * raw_open + (1.0 - ema_alpha) * prev_open
+                unlock_delta = float(gripper_cfg.get("lock_unlock_delta", 0.09))
+                hold_deadband = float(gripper_cfg.get("lock_deadband", 0.03))
+                if self._gripper_filter_state == "LOCKED" and abs(candidate - prev_open) < unlock_delta:
+                    open_val = prev_open
+                else:
+                    self._gripper_filter_state = "MOVING"
+                    previous_t = self._gripper_last_update_t or now - 1.0 / 30.0
+                    max_rate = float(gripper_cfg.get("max_gripper_rate_per_s", 1.2))
+                    max_delta = max_rate * max(now - previous_t, 1.0 / 30.0)
+                    step = candidate - prev_open
+                    open_val = prev_open + float(np.clip(step, -max_delta, max_delta))
+                    if abs(candidate - open_val) < hold_deadband:
+                        if self._gripper_settle_since is None:
+                            self._gripper_settle_since = now
+                        elif now - self._gripper_settle_since >= float(gripper_cfg.get("lock_time_s", 0.25)):
+                            self._gripper_filter_state = "LOCKED"
+                    else:
+                        self._gripper_settle_since = None
+            self._gripper_last_update_t = now
+            open_val = float(np.clip(open_val, 0.0, 1.0))
+            if endpoint_open <= 0.01:
+                open_val = 0.0
+            elif endpoint_open >= 0.99:
+                open_val = 1.0
+            if open_val <= 0.02 and raw_open <= 0.02:
+                open_val = 0.0
+            elif open_val >= 0.98 and raw_open >= 0.98:
+                open_val = 1.0
+            self._last_gripper = open_val
+            self._last_gripper_close = float(np.clip(1.0 - open_val, 0.0, 1.0))
             self._grip_closed = self._last_gripper_close > 0.5
-            self._last_gripper = 1.0 - self._last_gripper_close
+            self._last_claw_ratio = sphere_ratio
+            self._last_calib_pose = bool(calib_pose and not self._grip_closed)
+            return
+
+        opened = float(gesture.get("claw_open_ratio", 0.80))
+        closed = float(gesture.get("claw_close_ratio", 0.36))
+        pitch_down_bonus = float(gesture.get("claw_pitch_down_close_bonus", 0.05))
+        pitch_down_factor = float(np.clip((up_y - 0.35) / 0.5, 0.0, 1.0))
+        effective_close_ratio = closed + pitch_down_bonus * pitch_down_factor
+        d_2d: float | None = None
+        if (landmarks_uv is not None and landmarks_uv.shape == (21, 2)
+                and np.all(np.isfinite(landmarks_uv[[0, 4, 8, 9, 12]]))):
+            palm_scale_2d = float(np.linalg.norm(landmarks_uv[9] - landmarks_uv[0]))
+            d_2d = min(float(np.linalg.norm(landmarks_uv[4] - landmarks_uv[8])),
+                       float(np.linalg.norm(landmarks_uv[4] - landmarks_uv[12]))) / max(palm_scale_2d, 15.0)
+        claw_ratio = (0.65 * d_3d + 0.35 * d_2d) if d_2d is not None else d_3d
+        self._last_claw_ratio = float(claw_ratio)
+        raw_close = float(np.clip(
+            (opened - claw_ratio) / max(opened - effective_close_ratio, 1e-3), 0.0, 1.0))
+        alpha_close = float(gesture.get("grip_close_alpha", 0.50))
+        alpha_open = float(gesture.get("grip_ema_alpha", 0.35))
+        deadzone = max(float(gesture.get("grip_deadzone", 0.02)), 0.05)
+        release_hysteresis = float(gesture.get("grip_release_hysteresis", 0.06))
+        release_frames = max(1, int(gesture.get("grip_release_frames", 2)))
+        previous = self._last_gripper_close
+        if previous is None:
+            close = 0.0 if raw_close <= deadzone else (1.0 if raw_close >= 0.82 else raw_close)
+            self._grip_latched = close >= 1.0
+            self._grip_release_count = 0
+        elif self._grip_latched:
+            if claw_ratio > effective_close_ratio + release_hysteresis:
+                self._grip_release_count += 1
+                if self._grip_release_count >= release_frames:
+                    self._grip_latched = False
+                    self._grip_release_count = 0
+                    close = 0.0 if raw_close <= deadzone else min(raw_close, 0.95)
+                else:
+                    close = 1.0
+            else:
+                self._grip_release_count = 0
+                close = 1.0
         else:
-            if self._grip_closed:
-                if curl_cos > float(gesture.get("grip_curl_open", 0.45)):
-                    self._grip_closed = False
-            elif curl_cos < float(gesture.get("grip_curl_close", 0.20)):
-                self._grip_closed = True
-            opening = 0.0 if self._grip_closed else 1.0
-            previous = self._last_gripper
-            alpha = float(gesture.get("grip_alpha", 0.65))
-            self._last_gripper = opening if previous is None else alpha * opening + (1. - alpha) * previous
-            self._last_gripper_close = 1.0 - self._last_gripper
-        self._last_calib_pose = bool(frame[2] and not self._grip_closed)
+            if raw_close > previous:
+                close = alpha_close * raw_close + (1.0 - alpha_close) * previous
+                if close >= 0.82:
+                    close = 1.0
+                    self._grip_latched = True
+                    self._grip_release_count = 0
+            else:
+                close = alpha_open * raw_close + (1.0 - alpha_open) * previous
+                if close <= deadzone:
+                    close = 0.0
+        self._last_gripper_close = float(np.clip(close, 0.0, 1.0))
+        self._grip_closed = self._last_gripper_close > 0.5
+        self._last_gripper = 1.0 - self._last_gripper_close
+        self._last_calib_pose = bool(calib_pose and not self._grip_closed)
+
+    def _stabilize_wrist_angles(self, pitch: float, roll: float) -> tuple[float, float]:
+        """Reject one-frame palm flips, then median and EMA smooth wrist angles."""
+        values = [float(pitch), float(roll)]
+        previous = [self._last_pitch_angle, self._last_roll_angle]
+        limits = (math.radians(18.0), math.radians(22.0))
+        buffers = (self._pitch_angle_buf, self._roll_angle_buf)
+        filtered: list[float] = []
+        for index, (value, prev, limit, buf) in enumerate(zip(values, previous, limits, buffers)):
+            if prev is not None and abs(math.atan2(math.sin(value - prev), math.cos(value - prev))) > limit:
+                count = self._pitch_glitch_frames if index == 0 else self._roll_glitch_frames
+                if count < 3:
+                    value = prev
+                    count += 1
+                else:
+                    count = 0
+                if index == 0:
+                    self._pitch_glitch_frames = count
+                else:
+                    self._roll_glitch_frames = count
+            else:
+                if index == 0:
+                    self._pitch_glitch_frames = 0
+                else:
+                    self._roll_glitch_frames = 0
+            buf.append(value)
+            median_value = float(np.median(np.asarray(buf, dtype=np.float32)))
+            old = self._pitch_filtered if index == 0 else self._roll_filtered
+            alpha = float(np.clip(self.config.get("orientation", {}).get("wrist_filter_alpha", 0.18), 0.05, 1.0))
+            result = median_value if old is None else old + alpha * math.atan2(
+                math.sin(median_value - old), math.cos(median_value - old))
+            filtered.append(result)
+            if index == 0:
+                self._pitch_filtered = result
+                self._last_pitch_angle = result
+            else:
+                self._roll_filtered = result
+                self._last_roll_angle = result
+        return filtered[0], filtered[1]
 
     def _handedness(self, result, hand_index: int = 0) -> str | None:
         """Ignore isolated handedness changes while following one hand."""
@@ -488,6 +850,7 @@ class HandRGBDTracker:
     def _miss_mediapipe(self, shape: tuple[int, int]) -> tuple[np.ndarray, None, None, None]:
         """Expand the next track crop before falling back to full-frame search."""
         self.lost_frames += 1
+        self._had_track_loss = True
         self._pending_core = None
         self._last_landmarks_uv = None
         self.lock_misses = self.lost_frames
@@ -501,6 +864,8 @@ class HandRGBDTracker:
             self._velocity_center_uv = None
             self._velocity_depth_m = None
             self._detection_gap_frames = 1
+            self._last_jaw_roll_rad = None
+            self._position_median_buf.clear()
         return np.zeros(shape, np.uint8), None, None, None
 
     def _mp_rgb(self, image: np.ndarray) -> np.ndarray:
@@ -580,6 +945,8 @@ class HandRGBDTracker:
         else:
             if self._current_tracking_mode != "SEARCH":
                 self._last_landmarks_uv = None
+                self._last_world_landmarks = None
+                self._position_median_buf.clear()
             box = (0, 0, w, h)
             mp_image = cv2.resize(color, (int(cfg.get("search_width", 320)),
                                           int(cfg.get("search_height", 240))),
@@ -598,11 +965,25 @@ class HandRGBDTracker:
                                  for point in hand], dtype=np.float32)
         landmarks_uv[:, 0] = np.clip(landmarks_uv[:, 0], 0, w - 1)
         landmarks_uv[:, 1] = np.clip(landmarks_uv[:, 1], 0, h - 1)
-        previous_uv = self._last_landmarks_uv
-        if previous_uv is not None and previous_uv.shape == landmarks_uv.shape and self.lost_frames == 0:
-            alpha = float(np.clip(cfg.get("landmark_2d_ema_alpha", 1.0), 0.0, 1.0))
+        ema_alpha = float(np.clip(cfg.get("landmark_2d_ema_alpha", 0.30), 0.0, 1.0))
+        blend_frames = max(0, int(cfg.get("reacquire_blend_frames", 4)))
+        blend_alpha = float(np.clip(cfg.get("reacquire_blend_alpha", 0.20), 0.05, 1.0))
+        reacquiring = (self.lost_frames > 0 or self._had_track_loss)
+        if reacquiring and self._blend_landmarks_uv is not None and blend_frames > 0 and ema_alpha < 1.0:
+            self._reacquire_blend_remaining = max(self._reacquire_blend_remaining, blend_frames)
+            self._reacquire_pos_blend_remaining = max(self._reacquire_pos_blend_remaining, blend_frames)
+        previous_uv = self._blend_landmarks_uv if self._reacquire_blend_remaining > 0 else self._last_landmarks_uv
+        if previous_uv is not None and previous_uv.shape == landmarks_uv.shape:
+            if self._reacquire_blend_remaining > 0:
+                alpha = blend_alpha
+                self._reacquire_blend_remaining -= 1
+            elif self.lost_frames == 0:
+                alpha = ema_alpha
+            else:
+                alpha = blend_alpha if ema_alpha < 1.0 else 1.0
             landmarks_uv = (alpha * landmarks_uv + (1.0 - alpha) * previous_uv).astype(np.float32)
-        palm_points = np.rint(landmarks_uv[[0, 1, 5, 9, 13, 17]]).astype(np.int32)
+        # Rigid 5-point palm polygon [0, 5, 9, 13, 17] excluding thumb CMC (1) so pinching never drifts TCP.
+        palm_points = np.rint(landmarks_uv[[0, 5, 9, 13, 17]]).astype(np.int32)
         x0 = int(np.clip(np.min(palm_points[:, 0]), 0, w - 1))
         x1 = int(np.clip(np.max(palm_points[:, 0]) + 1, x0 + 1, w))
         y0 = int(np.clip(np.min(palm_points[:, 1]), 0, h - 1))
@@ -611,9 +992,66 @@ class HandRGBDTracker:
         offset = np.array([x0, y0], dtype=np.int32)
         cv2.fillConvexPoly(palm_crop, cv2.convexHull(palm_points - offset), 255)
         core = _core_depth_samples(palm_crop, depth[y0:y1, x0:x1], self._core_config)
+        min_valid = int(cfg.get("palm_min_valid_pixels", 15))
+        if core is None:
+            # Fist fallback: when hand curls into a tight fist and the 5-point palm polygon shrinks,
+            # include the rigid PIP knuckles [6, 10, 14, 18] so depth stays locked without HOLD drops.
+            fist_points = np.rint(landmarks_uv[[0, 5, 9, 13, 17, 6, 10, 14, 18]]).astype(np.int32)
+            x0 = int(np.clip(np.min(fist_points[:, 0]), 0, w - 1))
+            x1 = int(np.clip(np.max(fist_points[:, 0]) + 1, x0 + 1, w))
+            y0 = int(np.clip(np.min(fist_points[:, 1]), 0, h - 1))
+            y1 = int(np.clip(np.max(fist_points[:, 1]) + 1, y0 + 1, h))
+            palm_crop = np.zeros((y1 - y0, x1 - x0), np.uint8)
+            offset = np.array([x0, y0], dtype=np.int32)
+            cv2.fillConvexPoly(palm_crop, cv2.convexHull(fist_points - offset), 255)
+            core = _core_depth_samples(palm_crop, depth[y0:y1, x0:x1], self._core_config)
         if core is None:
             return self._miss_mediapipe(depth.shape)
-        core_depth = float(np.median(core[2]))
+        anchor = 0.65 * landmarks_uv[0] + 0.35 * landmarks_uv[9]
+        self._anchor_uv = (float(anchor[0]), float(anchor[1]))
+        anchor_radius = float(np.clip(cfg.get("depth_anchor_radius_px", 12.0), 8.0, 18.0))
+        ax, ay = int(round(anchor[0])), int(round(anchor[1]))
+        ax0, ax1 = max(0, ax - int(anchor_radius) - 1), min(w, ax + int(anchor_radius) + 2)
+        ay0, ay1 = max(0, ay - int(anchor_radius) - 1), min(h, ay + int(anchor_radius) + 2)
+        anchor_mask = np.zeros((ay1 - ay0, ax1 - ax0), np.uint8)
+        cv2.circle(anchor_mask, (ax - ax0, ay - ay0), int(round(anchor_radius)), 255, -1)
+        anchor_config = {**self._core_config,
+                         "palm_min_valid_pixels": int(cfg.get("depth_anchor_min_valid_pixels", 8)),
+                         "palm_core_fraction": 0.25}
+        anchor_core = _core_depth_samples(anchor_mask, depth[ay0:ay1, ax0:ax1], anchor_config)
+        if anchor_core is not None and len(anchor_core[2]) >= int(cfg.get("depth_anchor_min_valid_pixels", 8)):
+            anchor_depth = float(np.percentile(anchor_core[2], float(np.clip(cfg.get("depth_percentile", 30.0), 0.0, 100.0))))
+            self._depth_status = "TRACK"
+        else:
+            anchor_depth = None
+        core_depth = float(np.percentile(core[2], float(np.clip(cfg.get("depth_percentile", 30.0), 0.0, 100.0))))
+        if anchor_depth is not None:
+            core_depth = anchor_depth
+        previous_depth = self.previous_depth_m
+        raw_core_depth = core_depth
+        self._raw_depth_last = float(raw_core_depth)
+        self._filtered_depth_last = float(core_depth)
+        if previous_depth is not None:
+            gate = float(cfg.get("depth_gate_m", 0.035))
+            gated = core[2][np.abs(core[2] - previous_depth) <= gate]
+            if len(gated) >= int(cfg.get("depth_gate_min_pixels", 8)):
+                core_depth = float(np.percentile(gated, 30.0))
+                self._depth_status = "GATE"
+            elif abs(core_depth - previous_depth) > float(cfg.get("depth_glitch_m", 0.030)):
+                self._depth_glitch_frames += 1
+                if self._depth_glitch_frames <= int(cfg.get("depth_glitch_hold_frames", 4)):
+                    core_depth = float(previous_depth)
+                    self._depth_status = "GLITCH"
+                else:
+                    core_depth = float(previous_depth + 0.20 * (core_depth - previous_depth))
+                    self._depth_status = "BLEND"
+            else:
+                self._depth_glitch_frames = 0
+        else:
+            self._depth_glitch_frames = 0
+            self._depth_status = "TRACK"
+        if abs(core_depth - float(np.median(core[2]))) > 1e-6:
+            core = (core[0], core[1], np.full_like(core[2], core_depth), core[3], core[4])
         depth_jump = float(cfg.get("max_depth_jump_m", 0.10)) * min(
             1.0 + float(cfg.get("depth_jump_miss_gain", 0.35)) * self.lost_frames,
             float(cfg.get("depth_jump_max_scale", 2.0)))
@@ -621,31 +1059,49 @@ class HandRGBDTracker:
                            float(cfg.get("roi_velocity_damping", 0.65)) ** self.lost_frames *
                            (self.lost_frames + 1)) if self.previous_depth_m is not None else None
         if (predicted_depth is not None and
-                abs(core_depth - predicted_depth) > depth_jump):
+                abs(core_depth - predicted_depth) > depth_jump and
+                self._depth_status not in ("GLITCH", "BLEND")):
             return self._miss_mediapipe(depth.shape)
         tol = float(cfg.get("palm_depth_tol_m", 0.045))
         cut_low, cut_high = max(low, core_depth - tol), min(high, core_depth + tol)
         depth_crop = depth[y0:y1, x0:x1]
         final_crop = ((palm_crop > 0) & np.isfinite(depth_crop) &
                       (depth_crop >= cut_low) & (depth_crop <= cut_high)).astype(np.uint8) * 255
-        if np.count_nonzero(final_crop) < int(cfg.get("palm_min_valid_pixels", 15)):
-            return self._miss_mediapipe(depth.shape)
-        curl_landmarks = (result.multi_hand_world_landmarks[hand_index].landmark
-                          if result.multi_hand_world_landmarks and
-                          hand_index < len(result.multi_hand_world_landmarks) else hand)
+        if np.count_nonzero(final_crop) < min_valid:
+            if previous_depth is None or self._depth_status not in ("GLITCH", "BLEND"):
+                return self._miss_mediapipe(depth.shape)
+            final_crop = ((palm_crop > 0) & np.isfinite(depth_crop) &
+                          (depth_crop >= low) & (depth_crop <= high)).astype(np.uint8) * 255
+            if np.count_nonzero(final_crop) < min_valid:
+                return self._miss_mediapipe(depth.shape)
+        world_landmarks = (result.multi_hand_world_landmarks[hand_index].landmark
+                           if result.multi_hand_world_landmarks and
+                           hand_index < len(result.multi_hand_world_landmarks) else hand)
         lm = np.array([[float(point.x), float(point.y), float(point.z)]
-                       for point in curl_landmarks], dtype=np.float32)
-        wrist_len = np.mean(np.linalg.norm(lm[[5, 9, 13, 17]] - lm[0], axis=1)) + 1e-6
-        tip_len = np.mean(np.linalg.norm(lm[[8, 12, 16, 20]] - lm[0], axis=1))
+                       for point in world_landmarks], dtype=np.float32)
+        prev_lm = self._blend_world_landmarks if reacquiring else self._last_world_landmarks
+        if prev_lm is not None and prev_lm.shape == lm.shape:
+            if reacquiring and ema_alpha < 1.0:
+                w_alpha = blend_alpha
+            elif self.lost_frames == 0:
+                w_alpha = float(np.clip(
+                    cfg.get("world_landmark_ema_alpha",
+                            self.config.get("orientation", {}).get("world_landmark_ema_alpha", 0.65)),
+                    0.0, 1.0))
+            else:
+                w_alpha = 1.0
+            lm = (w_alpha * lm + (1.0 - w_alpha) * prev_lm).astype(np.float32)
+        self._last_world_landmarks = lm.copy()
+        self._blend_world_landmarks = lm.copy()
         handedness = self._handedness(result, hand_index)
         frame = hand_frame(lm, handedness, self._prev_e_palm)
         if frame is None:
             return self._miss_mediapipe(depth.shape)
-        self._last_curl_ratio = float(tip_len / wrist_len)
         self._last_palm_landmarks = lm[[0, 5, 9, 17]].copy()
         self._last_palm_world_5 = lm[[0, 5, 9, 13, 17]].copy()
-        self._accept_hand_frame(frame)
+        self._accept_hand_frame(frame, landmarks_uv, lm, handedness)
         self._last_landmarks_uv = landmarks_uv
+        self._blend_landmarks_uv = landmarks_uv.copy()
         self._roi_bbox = (int(np.min(landmarks_uv[:, 0])), int(np.min(landmarks_uv[:, 1])),
                           int(np.max(landmarks_uv[:, 0])) + 1,
                           int(np.max(landmarks_uv[:, 1])) + 1)
@@ -655,6 +1111,7 @@ class HandRGBDTracker:
         self._detection_gap_frames = self.lost_frames + 1
         self.lost_frames = 0
         self.lock_misses = 0
+        self._had_track_loss = False
         return final_mask, (cut_low, cut_high), None, None
 
     def _segment(self, color: np.ndarray, depth: np.ndarray) -> tuple[np.ndarray, tuple[float, float] | None, np.ndarray, np.ndarray]:
@@ -757,7 +1214,7 @@ class HandRGBDTracker:
                     self._landmarks = None
                     self._last_mp_points = None
                     self._mp_cache_age = 0
-                    self._last_curl_ratio = None
+                    self._last_jaw_roll_rad = None
             return np.zeros(depth.shape, np.uint8), (cut_low, cut_high), hist, edges
         self.lock_misses = 0
         index = min(ranked)[1]
@@ -890,6 +1347,25 @@ class HandRGBDTracker:
             out.roi_box = self._current_roi_box
             if self._last_landmarks_uv is not None:
                 out.landmarks_uv = self._last_landmarks_uv.copy()
+        if out.landmarks_uv is not None and out.landmarks_uv.shape == (21, 2):
+            uv = out.landmarks_uv
+            p_thumb = 0.5 * (uv[2] + uv[4])
+            p_fingers = 0.5 * (np.mean(uv[[6, 10, 14, 18]], axis=0) +
+                               np.mean(uv[[8, 12, 16, 20]], axis=0))
+            # Image +Y points down, so T above 4F gives a positive quarter turn.
+            v = p_fingers - p_thumb
+            span_px = float(np.linalg.norm(v))
+            if span_px >= float(self.config.get("orientation", {}).get("jaw_min_span_px", 12.0)):
+                self._last_jaw_roll_rad = float(np.arctan2(v[1], v[0]))
+            out.jaw_roll_rad = self._last_jaw_roll_rad
+            out.jaw_thumb_uv = (float(p_thumb[0]), float(p_thumb[1]))
+            out.jaw_fingers_uv = (float(p_fingers[0]), float(p_fingers[1]))
+            palm_uv = np.mean(uv[[0, 5, 9, 13, 17]], axis=0)
+            tip_dists_px = np.linalg.norm(uv[[4, 8, 12, 16, 20]] - palm_uv, axis=1)
+            out.sphere_center_uv = (float(palm_uv[0]), float(palm_uv[1]))
+            out.sphere_radius_px = float(0.6 * np.mean(tip_dists_px) + 0.4 * np.max(tip_dists_px))
+            anchor = 0.65 * uv[0] + 0.35 * uv[9]
+            out.anchor_uv = (float(anchor[0]), float(anchor[1]))
         if self._last_palm_landmarks is not None:
             out.palm_landmarks = self._last_palm_landmarks.copy()
         out.area_px = int(np.count_nonzero(mask))
@@ -901,7 +1377,36 @@ class HandRGBDTracker:
         out.valid_depth_pixels = core_debug.get("valid_pixels", 0)
         out.palm_core_roi = core_debug.get("core_roi")
         if center is not None:
-            out.center_uv, out.palm_radius_px, out.position_m = center
+            out.center_uv, out.palm_radius_px, raw_pos = center
+            raw_pos = np.asarray(raw_pos, dtype=np.float32)
+            if self._raw_depth_last is not None:
+                raw_pos[2] = self._raw_depth_last
+            if self._anchor_uv is not None and self._depth_status:
+                au, av = self._anchor_uv
+                z_anchor = float(raw_pos[2])
+                raw_pos = np.array([(au - intr.ppx) * z_anchor / intr.fx,
+                                    (av - intr.ppy) * z_anchor / intr.fy,
+                                    z_anchor], dtype=np.float32)
+                out.center_uv = (int(round(au)), int(round(av)))
+                out.anchor_uv = self._anchor_uv
+            out.raw_position_m = raw_pos.copy()
+            seg_cfg = self.config["segmentation"]
+            med_win = max(1, int(seg_cfg.get("position_median_window", 5)))
+            if self._position_median_buf.maxlen != med_win:
+                self._position_median_buf = deque(self._position_median_buf, maxlen=med_win)
+            self._position_median_buf.append(raw_pos.copy())
+            if len(self._position_median_buf) > 1:
+                filtered_pos = np.median(
+                    np.stack(self._position_median_buf, axis=0), axis=0
+                ).astype(np.float32)
+            else:
+                filtered_pos = raw_pos.copy()
+            if self._reacquire_pos_blend_remaining > 0 and self._blend_position_m is not None:
+                p_alpha = float(np.clip(seg_cfg.get("reacquire_blend_alpha", 0.20), 0.05, 1.0))
+                filtered_pos = (p_alpha * filtered_pos + (1.0 - p_alpha) * self._blend_position_m).astype(np.float32)
+                self._reacquire_pos_blend_remaining -= 1
+            out.position_m = filtered_pos
+            self._blend_position_m = filtered_pos.copy()
             self.previous_center_uv = out.center_uv
             self.previous_depth_m = float(out.position_m[2])
             self.previous_palm_radius_px = out.palm_radius_px
@@ -917,8 +1422,6 @@ class HandRGBDTracker:
                         np.clip(delta_z, -0.10, 0.10))
                 self._velocity_center_uv = out.center_uv
                 self._velocity_depth_m = float(out.position_m[2])
-            (out.solidity, out.circularity, out.defect_count, out.defect_points,
-             out.contour, out.hull, out.gesture_raw) = gesture_features(mask, out.palm_radius_px, self.config["gesture"])
         t_geometry = time.perf_counter()
         if out.position_m is not None:
             if self.orientation_mode == "none":
@@ -928,6 +1431,7 @@ class HandRGBDTracker:
                 candidate = self._landmark_orientation(color_bgr, depth_m, mask,
                                                         float(out.position_m[2]), intr)
                 if (candidate is not None and self.config["segmentation"]["mode"] == "mediapipe_depth"
+                        and self.config["orientation"].get("fusion_alpha", 0.20) > 0.0
                         and self._last_palm_world_5 is not None and out.landmarks_uv is not None):
                     candidate = fuse_palm_orientation(
                         self._last_palm_world_5, out.landmarks_uv[[0, 5, 9, 13, 17]],
@@ -945,12 +1449,14 @@ class HandRGBDTracker:
             self._landmarks = None
             self._last_mp_points = None
             self._mp_cache_age = 0
-            if self.config["segmentation"]["mode"] != "mediapipe_depth":
-                self._last_curl_ratio = None
-        if out.position_m is not None and self._last_gripper is not None:
-            out.gripper = self._last_gripper
+        if out.position_m is not None and self._last_gripper_close is not None:
             out.gripper_close = self._last_gripper_close
-            out.gesture_raw = "CLOSE" if self._grip_closed else "OPEN"
+            out.gripper = self._last_gripper
+            out.claw_ratio = self._last_claw_ratio
+            out.sphere_ratio = self._last_sphere_ratio
+            out.wrist_pitch_3d_rad = self._last_wrist_pitch_3d
+            out.wrist_roll_3d_rad = self._last_wrist_roll_3d
+            out.gesture_raw = "CLOSE" if self._last_gripper_close > 0.5 else "OPEN"
             out.is_calib_pose = bool(self._last_calib_pose and out.mp_ok and
                                      self.orientation_mode == "hybrid_palm_plane")
         if self.config["segmentation"]["mode"] == "mediapipe_depth":
@@ -960,7 +1466,10 @@ class HandRGBDTracker:
                                    self._last_mp_frame is not None))):
                 self._last_valid_pose = (out.position_m.copy(), out.quaternion_xyzw.copy(),
                                          out.gripper, out.gesture_raw, out.center_uv, out.palm_radius_px,
-                                         None if out.palm_landmarks is None else out.palm_landmarks.copy())
+                                         None if out.palm_landmarks is None else out.palm_landmarks.copy(),
+                                         out.jaw_thumb_uv, out.jaw_fingers_uv, out.jaw_roll_rad,
+                                         out.claw_ratio, out.sphere_ratio, out.sphere_center_uv,
+                                         out.sphere_radius_px, out.wrist_pitch_3d_rad, out.wrist_roll_3d_rad)
                 self._last_valid_time = start
             elif out.position_m is None:
                 hold_s = float(self.config["segmentation"].get("blind_spot_hold_s", 0.35))
@@ -970,12 +1479,23 @@ class HandRGBDTracker:
                              start - self._last_valid_time <= hold_s)
                 if (self._last_valid_pose is not None and self._last_valid_time is not None and
                         (hold_frames or hold_time)):
-                    pos, quat, grip, gesture, center_uv, radius, palm_landmarks = self._last_valid_pose
+                    (pos, quat, grip, gesture, center_uv, radius, palm_landmarks,
+                     jaw_thumb_uv, jaw_fingers_uv, jaw_roll_rad, claw_ratio,
+                     sphere_ratio, sphere_center_uv, sphere_radius_px,
+                     wrist_pitch_3d, wrist_roll_3d) = self._last_valid_pose
                     out.position_m, out.quaternion_xyzw = pos.copy(), quat.copy()
                     out.gripper, out.gesture_raw = grip, gesture
                     out.gripper_close = 1.0 - grip
+                    out.claw_ratio = claw_ratio
+                    out.sphere_ratio = sphere_ratio
+                    out.sphere_center_uv = sphere_center_uv
+                    out.sphere_radius_px = sphere_radius_px
+                    out.wrist_pitch_3d_rad = wrist_pitch_3d
+                    out.wrist_roll_3d_rad = wrist_roll_3d
                     out.palm_landmarks = None if palm_landmarks is None else palm_landmarks.copy()
                     out.center_uv, out.palm_radius_px = center_uv, radius
+                    out.jaw_thumb_uv, out.jaw_fingers_uv, out.jaw_roll_rad = (
+                        jaw_thumb_uv, jaw_fingers_uv, jaw_roll_rad)
                     out.is_holding = True
                     out.tracking_mode = "HOLD"
                     out.mp_ok = False
@@ -983,14 +1503,20 @@ class HandRGBDTracker:
                     self._last_valid_pose = None
                     self._last_valid_time = None
                     self._accept_hand_frame(None)
-                    self._last_curl_ratio = None
                     self._last_landmarks_uv = None
+                    self._last_jaw_roll_rad = None
                     self._roi_bbox = None
+                    self._position_median_buf.clear()
                     self.rotation_filter.reset()
                     self.previous_rotation = None
         elif out.position_m is None:
             self._accept_hand_frame(None)
+            self._last_jaw_roll_rad = None
+            self._position_median_buf.clear()
         out.timings_ms = {"segmentation": (t_seg - start) * 1000,
                           "geometry": (t_geometry - t_seg) * 1000,
                           "orientation": (time.perf_counter() - t_geometry) * 1000}
+        out.depth_status = self._depth_status
+        out.raw_depth_m = self._raw_depth_last
+        out.gripper_filter_state = self._gripper_filter_state
         return out

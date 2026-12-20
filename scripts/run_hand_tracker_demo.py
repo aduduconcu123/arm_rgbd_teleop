@@ -78,6 +78,9 @@ def draw_rgb(color: np.ndarray, obs: HandObservation, intr: CameraIntrinsics,
     if obs.center_uv is not None:
         cv2.circle(panel, obs.center_uv, int(obs.palm_radius_px), (255, 255, 255), 2)
         cv2.circle(panel, obs.center_uv, 4, (0, 0, 255), -1)
+    if obs.anchor_uv is not None:
+        anchor = (int(round(obs.anchor_uv[0])), int(round(obs.anchor_uv[1])))
+        cv2.circle(panel, anchor, 12, (255, 0, 0), 1, cv2.LINE_AA)
     if obs.position_m is not None and obs.quaternion_xyzw is not None:
         rot = Rotation.from_quat(obs.quaternion_xyzw).as_matrix()
         origin = obs.position_m
@@ -88,7 +91,8 @@ def draw_rgb(color: np.ndarray, obs: HandObservation, intr: CameraIntrinsics,
             if endpoint[2] > 0:
                 u = int(round(intr.fx * endpoint[0] / endpoint[2] + intr.ppx))
                 v = int(round(intr.fy * endpoint[1] / endpoint[2] + intr.ppy))
-                direction = np.array([u - obs.center_uv[0], v - obs.center_uv[1]], dtype=float)
+                direction = np.array([u - (intr.fx * origin[0] / origin[2] + intr.ppx),
+                                      v - (intr.fy * origin[1] / origin[2] + intr.ppy)])
                 length = np.linalg.norm(direction)
                 if length >= 3.:
                     tip = tuple(np.rint(np.asarray(obs.center_uv) + direction / length * axis_length_px).astype(int))
@@ -99,6 +103,32 @@ def draw_rgb(color: np.ndarray, obs: HandObservation, intr: CameraIntrinsics,
                     cv2.circle(panel, obs.center_uv, 10 + 4 * axis, color_bgr, 2)
                     label(panel, name, obs.center_uv[0] + 15, obs.center_uv[1] + 15 + 18 * axis,
                           color_bgr, 0.65)
+    if obs.sphere_ratio is not None and obs.sphere_center_uv is not None and obs.sphere_radius_px is not None:
+        open_ratio = (
+            float(np.clip(obs.gripper, 0.0, 1.0))
+            if obs.gripper is not None
+            else (1.0 - float(np.clip(obs.gripper_close, 0.0, 1.0)) if obs.gripper_close is not None else 1.0)
+        )
+        # Smooth color transition: green (open=1.0) -> orange -> red (closed=0.0)
+        sphere_bgr = (
+            0,
+            int(round(50 + 185 * open_ratio)),
+            int(round(255 * (1.0 - open_ratio) + 40 * open_ratio)),
+        )
+        sc = (int(round(obs.sphere_center_uv[0])), int(round(obs.sphere_center_uv[1])))
+        sr = max(8, int(round(obs.sphere_radius_px)))
+        cv2.circle(panel, sc, sr, sphere_bgr, 2, cv2.LINE_AA)
+        cv2.circle(panel, sc, 4, sphere_bgr, -1, cv2.LINE_AA)
+        label(panel, f"S:{obs.sphere_ratio:.2f} Open:{open_ratio:.2f}",
+              max(8, sc[0] - 48), max(22, sc[1] - sr - 8), sphere_bgr, 0.48)
+    elif obs.jaw_thumb_uv is not None and obs.jaw_fingers_uv is not None:
+        pt_t = (int(round(obs.jaw_thumb_uv[0])), int(round(obs.jaw_thumb_uv[1])))
+        pt_4f = (int(round(obs.jaw_fingers_uv[0])), int(round(obs.jaw_fingers_uv[1])))
+        cv2.line(panel, pt_t, pt_4f, (0, 255, 255), 2, cv2.LINE_AA)
+        cv2.circle(panel, pt_t, 5, (0, 255, 0), -1, cv2.LINE_AA)
+        label(panel, "T", pt_t[0] + 7, pt_t[1] - 6, (0, 255, 0), 0.55)
+        cv2.circle(panel, pt_4f, 5, (0, 0, 255), -1, cv2.LINE_AA)
+        label(panel, "4F", pt_4f[0] + 7, pt_4f[1] - 6, (0, 0, 255), 0.55)
     label(panel, "RGB | Red 4-Fingers  Green Thumb  Blue Palm-Out", 10, 24)
     return panel
 
@@ -216,31 +246,122 @@ def telemetry_fields(sink) -> list[str]:
 def main() -> None:
     """Run the visual demo and always close camera, tracker, CSV and windows."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=WORKSPACE / "config" / "hand_teleop.yaml")
+    parser.add_argument("--config", type=Path, default=None,
+                        help="YAML config path (uses the active B601-RS config when omitted)")
     parser.add_argument("--sim-mujoco", action="store_true", help="Open the B601-RS MuJoCo viewer")
+    parser.add_argument("--b601-rs", action="store_true",
+                        help="Drive the real 7-motor Seeed reBot Arm B601-RS (CAN IDs 1..7) with MuJoCo preview")
+    parser.add_argument("--can-channel", type=str, default=None,
+                        help="Override SocketCAN channel for B601-RS (default from YAML: can0)")
+    parser.add_argument("--b601-speed-deg-s", type=float, default=None,
+                        help="Override startup max B601-RS speed in deg/s (default from YAML: 15.0)")
+    parser.add_argument("--b601-dry-run", action="store_true",
+                        help="Run D435i + MuJoCo + B601-RS rate limiter & gravity FF without opening SocketCAN")
+    parser.add_argument("--leader-3215", action="store_true",
+                        help="Drive the 6-DOF Feetech STS3215 leader arm (no gripper) slowly with MuJoCo preview")
+    parser.add_argument("--leader-port", type=str, default=None,
+                        help="Override STS3215 serial port (e.g. /dev/ttyACM0 or /dev/ttyUSB0; default: auto)")
+    parser.add_argument("--leader-speed-deg-s", type=float, default=None,
+                        help="Override max STS3215 speed in deg/s (default from YAML: 15.0)")
+    parser.add_argument("--leader-dry-run", action="store_true",
+                        help="Run D435i + MuJoCo + STS3215 rate limiter without opening a serial port")
+    parser.add_argument("--headless-mujoco", action="store_true",
+                        help="Solve MuJoCo IK without opening the 3D MuJoCo viewer window")
     parser.add_argument("--record-telemetry", action="store_true",
                         help="Start a CSV log immediately, including MuJoCo qpos/ctrl when enabled")
     args = parser.parse_args()
-    with args.config.open(encoding="utf-8") as stream:
+    use_b601_rs = bool(args.b601_rs or args.b601_dry_run)
+    use_leader = bool(args.leader_3215 or args.leader_dry_run)
+    if use_b601_rs and use_leader:
+        parser.error("Chi chon mot che do phan cung: --b601-rs HOAC --leader-3215.")
+    if args.config is not None:
+        config_path = args.config
+    elif use_b601_rs:
+        config_path = WORKSPACE / "config" / "hand_teleop.yaml"
+    elif use_leader:
+        config_path = WORKSPACE / "config" / "hand_teleop_leader_3215.yaml"
+    else:
+        config_path = WORKSPACE / "config" / "hand_teleop.yaml"
+    with config_path.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
     camera = tracker = log_file = None
     sink = None
-    if args.sim_mujoco:
+    hw_tag = "B601-RS" if use_b601_rs else "STS3215"
+    if args.sim_mujoco or use_leader or use_b601_rs:
         from arm_rgbd_teleop.mujoco_b601_sink import MujocoB601Sink
         sim = config.get("mujoco", {})
-        sink = MujocoB601Sink(model_path=sim["model_path"],
-                             max_dq_rad=sim.get("max_dq_rad", 0.08),
-                             position_only=bool(config["mapper"].get("lock_wrist_orientation", False)),
-                             wrist_bind_joints=tuple(sim.get("wrist_bind_joints", [4, 5])))
+        mujoco_sink = MujocoB601Sink(
+            model_path=sim["model_path"],
+            headless=bool(args.headless_mujoco),
+            max_dq_rad=sim.get("max_dq_rad", 0.08),
+            position_only=bool(config["mapper"].get("lock_wrist_orientation", False)),
+            wrist_bind_joints=tuple(sim.get("wrist_bind_joints", [4, 5])),
+            initial_qpos=sim.get("initial_qpos"),
+        )
+        mujoco_sink.ik_config = sim
+        if use_b601_rs:
+            from arm_rgbd_teleop.b601_rs_can_sink import B601RsCanSink
+            rs_cfg = dict(config.get("b601_rs", {}))
+            if args.can_channel:
+                rs_cfg["channel"] = args.can_channel
+            if args.b601_speed_deg_s is not None:
+                rs_cfg["max_speed_deg_s"] = float(args.b601_speed_deg_s)
+            try:
+                sink = B601RsCanSink(mujoco_sink, rs_cfg, dry_run=bool(args.b601_dry_run))
+            except Exception:
+                mujoco_sink.close()
+                raise
+            chan_msg = "DRY-RUN" if args.b601_dry_run else sink.channel
+            print(
+                f"[B601-RS SAFE MODE] can={chan_msg} IDs={list(sink.all_motor_ids)} "
+                f"max_speed={sink.max_speed_deg_s:.1f} deg/s (+/- to adjust) "
+                f"gripper={'ID ' + str(sink.gripper_motor_id) if sink.gripper_motor_id else 'OFF'} | "
+                "Arm starts FREE until you press 'h' (Home). Press 't' or 'q' to safely park [0..0] & release torque."
+            )
+            for mid, info in sink.health.items():
+                print(
+                    f"  ID {mid} ({info.joint_name:<7} {info.model}): "
+                    f"pos={info.position_rad:+.3f} rad ({info.angle_deg:+6.1f} deg) "
+                    f"T_mos={info.temperature_c:.1f}C fault=0x{info.fault_mask:04X}"
+                )
+        elif use_leader:
+            from arm_rgbd_teleop.sts3215_leader_sink import Sts3215LeaderSink
+            leader_cfg = dict(config.get("leader_sts3215", {}))
+            if args.leader_port:
+                leader_cfg["port"] = args.leader_port
+            if args.leader_speed_deg_s is not None:
+                leader_cfg["max_speed_deg_s"] = float(args.leader_speed_deg_s)
+            try:
+                sink = Sts3215LeaderSink(mujoco_sink, leader_cfg, dry_run=bool(args.leader_dry_run))
+            except Exception:
+                mujoco_sink.close()
+                raise
+            port_msg = "DRY-RUN" if args.leader_dry_run else sink.bus.port_name
+            tq_pct = [int(round(x / 10)) for x in sink.torque_limits_permille]
+            print(
+                f"[STS3215 SAFE MODE] port={port_msg} IDs={list(sink.servo_ids)} "
+                f"max_speed={sink.max_speed_deg_s:.1f} deg/s torque%={tq_pct} "
+                "gripper=DISABLED | Arm starts FREE (limp) until you press 'h' (Home). Press 't' anytime to release torque."
+            )
+            for sid, info in sink.health.items():
+                warn = " [NEAR 0/4095 WRAP EDGE!]" if info.near_wrap_edge else ""
+                print(
+                    f"  ID {sid}: raw={info.raw_ticks:4d} ({info.angle_deg:6.1f} deg) "
+                    f"V={info.voltage_v:.1f}V T={info.temperature_c}C{warn}"
+                )
+        else:
+            sink = mujoco_sink
     mapper = TeleopMapper(config, sink=sink)
     writer = None
     active_fields = telemetry_fields(sink)
     previous_time = time.perf_counter()
     fps = 0.
     last_draw = -float("inf")
+    last_diag_print = -float("inf")
     title = "Virtual Vive Tracker | D435"
     try:
         camera = RealSenseDepthCamera(config["camera"], config["depth"])
+        title = f"Virtual Vive Tracker | {getattr(camera, 'device_name', 'RealSense')}"
         tracker = HandRGBDTracker(config)
         if args.record_telemetry:
             log_dir = WORKSPACE / "logs"
@@ -275,26 +396,85 @@ def main() -> None:
                                config["orientation"].get("axis_display_length_px", 55),
                                tracker.debug_overlay)
                 hand_status = "LOST" if mapper.hand_lost else "OK"
-                grip_pct = f"{100 * obs.gripper_close:.0f}%" if obs.gripper_close is not None else "--"
+                open_ratio = (
+                    float(obs.gripper) if obs.gripper is not None
+                    else (1.0 - float(obs.gripper_close) if obs.gripper_close is not None else None)
+                )
+                grip_open_txt = f"{open_ratio:.2f}" if open_ratio is not None else "--"
+                sphere_txt = f"{obs.sphere_ratio:.2f}" if obs.sphere_ratio is not None else "--"
                 target = mapper.last_target
-                pitch = (f"{np.degrees(target.wrist_pitch_delta):+.1f}"
-                         if target is not None and target.wrist_pitch_delta is not None else "--")
-                roll = (f"{np.degrees(target.wrist_roll_delta):+.1f}"
-                        if target is not None and target.wrist_roll_delta is not None else "--")
-                status = (f"{mapper.state.value} ({hand_status}) | Grip: {grip_pct} | "
-                          f"Pitch: {pitch} | Roll: {roll} | FPS:{fps:.1f}")
+                if mapper.state.value in ("IDLE", "HOMING"):
+                    pitch = "--"
+                    roll = "--"
+                else:
+                    if target is not None and target.wrist_pitch_delta is not None:
+                        pitch = f"{np.degrees(target.wrist_pitch_delta):+.1f}"
+                    else:
+                        pitch = "--"
+                    if target is not None and target.wrist_roll_delta is not None:
+                        roll = f"{np.degrees(target.wrist_roll_delta):+.1f}"
+                    else:
+                        roll = "--"
+                status = (f"{mapper.state.value} ({hand_status}) | Open:{grip_open_txt} S:{sphere_txt} | "
+                          f"Pitch:{pitch}d Roll:{roll}d | FPS:{fps:.1f}")
+                if sink is not None:
+                    joints, _ = sink.telemetry_snapshot()
+                    if use_b601_rs:
+                        status += (
+                            f" | J1:{np.degrees(joints[0]):+.0f} J2:{np.degrees(joints[1]):+.0f} "
+                            f"J3:{np.degrees(joints[2]):+.0f} J4:{np.degrees(joints[3]):+.0f} J6:{np.degrees(joints[5]):+.0f}"
+                        )
+                    else:
+                        status += f" | J4:{np.degrees(joints[3]):+.1f} J6:{np.degrees(joints[5]):+.1f}"
+                    if hasattr(sink, "leader_status_summary"):
+                        status += f" | {sink.leader_status_summary()}"
                 if mapper.state.value == "HOMING":
                     status += f" | Home {len(mapper.samples)}/{mapper.mapper['homing_frames']}"
                 label(rgb, status, 10, 50, (0, 0, 255) if mapper.hand_lost else (0, 255, 255), 0.45)
+                ik_diag = sink.ik_diagnostics() if (sink is not None and hasattr(sink, "ik_diagnostics")) else {}
+                raw_z_txt = f"{obs.raw_position_m[2]:.3f}" if obs.raw_position_m is not None else "--"
+                flt_z_txt = f"{obs.position_m[2]:.3f}" if obs.position_m is not None else "--"
+                tcp_err_mm = float(ik_diag.get("tcp_err_mm", 0.0))
+                max_dq_s = float(ik_diag.get("max_dq_deg_s", 0.0))
+                sing_flag = bool(ik_diag.get("singularity_damped", False))
+                ws_flag = bool(getattr(mapper, "last_workspace_clamped", False))
+                flags_str = " ".join(
+                    tag for tag, on in (
+                        ("WS_CLAMP", ws_flag),
+                        ("SING_DAMP", sing_flag),
+                        ("IK_GUARD", bool(ik_diag.get("ik_jump_rejected", False) or ik_diag.get("branch_rejected", False))),
+                    ) if on
+                )
+                if use_b601_rs or tracker.debug_overlay:
+                    diag_line = (
+                        f"Zraw:{raw_z_txt}m Zflt:{flt_z_txt}m | TCPerr:{tcp_err_mm:.1f}mm "
+                        f"| MaxDQ:{max_dq_s:.1f}d/s"
+                    )
+                    if flags_str:
+                        diag_line += f" | [{flags_str}]"
+                    diag_color = (0, 165, 255) if flags_str else (180, 255, 180)
+                    label(rgb, diag_line, 10, 72, diag_color, 0.43)
                 if tracker.debug_overlay:
-                    z_text = f"{obs.position_m[2]:.3f}" if obs.position_m is not None else "--"
                     grip_text = f"{obs.gripper_close:.2f}" if obs.gripper_close is not None else "--"
-                    hud = (f"FPS:{fps:.1f} Latency:{(frame_time - started) * 1000:.1f}ms "
-                           f"Mode:{obs.tracking_mode} Z:{z_text}m "
-                           f"Valid:{obs.valid_depth_pixels} Grip:{grip_text}")
-                    label(rgb, hud, 10, 74, (0, 255, 255), 0.43)
-                label(rgb, "h:Home  Space:Clutch  r:Reset  v:Debug  q:Quit", 10,
-                      rgb.shape[0] - 12, (220, 220, 220), 0.48)
+                    claw_text = f"{obs.claw_ratio:.2f}" if obs.claw_ratio is not None else "--"
+                    hud = (f"Latency:{(frame_time - started) * 1000:.1f}ms "
+                           f"Mode:{obs.tracking_mode} Valid:{obs.valid_depth_pixels} "
+                           f"Z:{obs.depth_status or '--'} Grip:{grip_text} "
+                           f"[{obs.gripper_filter_state or '--'}] ClawR:{claw_text} "
+                           f"P/R:{pitch}/{roll}")
+                    label(rgb, hud, 10, 94, (0, 255, 255), 0.43)
+                if use_b601_rs and mapper.state.value == "TRACKING" and frame_time - last_diag_print >= 2.0:
+                    last_diag_print = frame_time
+                    print(
+                        f"[B601-DIAG] Zraw={raw_z_txt}m Zflt={flt_z_txt}m "
+                        f"TCPerr={tcp_err_mm:.2f}mm MaxDQ={max_dq_s:.1f}deg/s "
+                        f"ws_clamp={int(ws_flag)} sing_damp={int(sing_flag)}"
+                    )
+                hotkeys = "h:Home  Space:Clutch  r:Reset  v:Debug  q:Quit"
+                if hasattr(sink, "toggle_torque"):
+                    hotkeys = "h:Home  Space:Clutch  -/+:Speed  t:TorqueOff/On  r:Reset  v:Debug  q:Quit"
+                label(rgb, hotkeys, 10,
+                      rgb.shape[0] - 12, (220, 220, 220), 0.44)
                 cv2.imshow(title, rgb)
                 last_draw = frame_time
             key = cv2.waitKey(1) & 0xFF
@@ -306,6 +486,20 @@ def main() -> None:
                 mapper.toggle_clutch(obs)
             elif key == ord("r"):
                 mapper.reset()
+                tracker.reset()
+                if hasattr(sink, "reset_to_home"):
+                    sink.reset_to_home()
+            elif key == ord("t") and hasattr(sink, "toggle_torque"):
+                armed = sink.toggle_torque()
+                if not armed:
+                    mapper.reset()
+                print(f"[{hw_tag}] Torque {'ARMED (holding current pose)' if armed else 'RELEASED (FREE)'}")
+            elif key in (ord("-"), ord("_"), ord("[")) and hasattr(sink, "adjust_speed_deg_s"):
+                new_spd = sink.adjust_speed_deg_s(-5.0)
+                print(f"[{hw_tag}] Max speed -> {new_spd:.0f} deg/s")
+            elif key in (ord("+"), ord("="), ord("]")) and hasattr(sink, "adjust_speed_deg_s"):
+                new_spd = sink.adjust_speed_deg_s(5.0)
+                print(f"[{hw_tag}] Max speed -> {new_spd:.0f} deg/s")
             elif key == ord("f"):
                 camera.enable_filter = not camera.enable_filter
             elif key == ord("m"):

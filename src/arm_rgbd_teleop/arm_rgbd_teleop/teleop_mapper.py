@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 import math
+from statistics import median
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .filters import GripperHysteresis, PoseFilter, quaternion_angle, unit_quaternion
+from .filters import GripperHysteresis, OneEuroFilter, PoseFilter, quaternion_angle, unit_quaternion
 from .hand_rgbd_tracker import HandObservation
 
 
@@ -65,7 +67,7 @@ class TeleopMapper:
         self.mapper = config["mapper"]
         self.state = TeleopState.IDLE
         self.sink = sink if sink is not None else DummyRobotSink()
-        if hasattr(self.sink, "_ik_step"):
+        if hasattr(self.sink, "_ik_step") or hasattr(self.sink, "mujoco_sink"):
             self.sink.ik_config = config.get("mujoco", {})
         self.filter = PoseFilter(config["filters"], enable_rotation_stabilizer=False)
         self.gripper = GripperHysteresis(config["filters"]["gripper_debounce_frames"])
@@ -75,30 +77,69 @@ class TeleopMapper:
         self.home_hand_pos: np.ndarray | None = None
         self.home_hand_quat: np.ndarray | None = None
         self.home_palm_axes: tuple[np.ndarray, np.ndarray] | None = None
+        self.home_jaw_roll_rad: float | None = None
+        self.home_wrist_pitch_3d: float | None = None
+        self.home_wrist_roll_3d: float | None = None
         self.home_robot_pos = np.asarray(self.mapper["home_position_m"], dtype=float)
         self.home_robot_quat = unit_quaternion(self.mapper["home_quaternion_xyzw"])
         self.samples: list[tuple[np.ndarray, np.ndarray]] = []
+        self._jaw_roll_samples: list[float | None] = []
+        self._wrist_pitch_3d_samples: list[float | None] = []
+        self._wrist_roll_3d_samples: list[float | None] = []
         self.last_target: RobotTarget | None = None
         self.last_raw_target_position_m: np.ndarray | None = None
+        self.last_workspace_clamped = False
         self.hand_lost = False
         self._calib_pose_since: float | None = None
         self._wrist_raw_reference = np.zeros(2, dtype=np.float32)
         self._wrist_deltas = np.zeros(2, dtype=np.float32)
+        self._wrist_deadzone = np.array([
+            float(self.mapper.get("pitch_deadzone_rad", self.mapper.get("wrist_deadzone_rad", 0.05))),
+            float(self.mapper.get("roll_deadzone_rad", self.mapper.get("wrist_deadzone_rad", 0.04))),
+        ], dtype=float)
+        self._wrist_step = np.array([
+            float(self.mapper.get("pitch_max_step_rad", 0.14)),
+            float(self.mapper.get("roll_max_step_rad", 0.18)),
+        ], dtype=float)
+        filters_cfg = config.get("filters", {})
+        self._pitch_one_euro = OneEuroFilter(
+            float(self.mapper.get("pitch_min_cutoff", 1.0)),
+            float(self.mapper.get("pitch_beta", 1.5)),
+            float(self.mapper.get("pitch_d_cutoff", filters_cfg.get("d_cutoff", 1.0))))
+        self._roll_one_euro = OneEuroFilter(
+            float(self.mapper.get("roll_min_cutoff", filters_cfg.get("min_cutoff", 1.1))),
+            float(self.mapper.get("roll_beta", filters_cfg.get("beta", 1.8))),
+            float(self.mapper.get("roll_d_cutoff", filters_cfg.get("d_cutoff", 1.0))))
+        self._reset_wrist_state()
+
+    def _reset_wrist_state(self) -> None:
+        self._prev_roll_rad: float | None = None
+        self._roll_window = deque([0.0, 0.0], maxlen=3)
+        self._wrist_raw_reference.fill(0.0)
+        self._wrist_deltas.fill(0.0)
+        self._pitch_one_euro.reset()
+        self._roll_one_euro.reset()
 
     def reset(self) -> None:
         """Enter IDLE and clear all tracking and filter history."""
         self.state = TeleopState.IDLE
         self.samples.clear()
+        self._jaw_roll_samples.clear()
+        self._wrist_pitch_3d_samples.clear()
+        self._wrist_roll_3d_samples.clear()
         self.home_hand_pos = self.home_hand_quat = None
         self.home_palm_axes = None
+        self.home_jaw_roll_rad = None
+        self.home_wrist_pitch_3d = None
+        self.home_wrist_roll_3d = None
         self.home_robot_pos = np.asarray(self.mapper["home_position_m"], dtype=float)
         self.home_robot_quat = unit_quaternion(self.mapper["home_quaternion_xyzw"])
         self.last_target = None
         self.last_raw_target_position_m = None
+        self.last_workspace_clamped = False
         self.hand_lost = False
         self._calib_pose_since = None
-        self._wrist_raw_reference.fill(0.0)
-        self._wrist_deltas.fill(0.0)
+        self._reset_wrist_state()
         self.filter.reset()
         self.gripper = GripperHysteresis(self.config["filters"]["gripper_debounce_frames"])
 
@@ -111,10 +152,15 @@ class TeleopMapper:
             self.home_robot_pos = self.last_target.position_m.copy()
             self.home_robot_quat = self.last_target.quaternion_xyzw.copy()
         self.samples.clear()
+        self._jaw_roll_samples.clear()
+        self._wrist_pitch_3d_samples.clear()
+        self._wrist_roll_3d_samples.clear()
         self.home_palm_axes = None
+        self.home_jaw_roll_rad = None
+        self.home_wrist_pitch_3d = None
+        self.home_wrist_roll_3d = None
         self.filter.reset()
-        self._wrist_raw_reference.fill(0.0)
-        self._wrist_deltas.fill(0.0)
+        self._reset_wrist_state()
         self.state = TeleopState.HOMING
 
     def toggle_clutch(self, observation: HandObservation | None = None) -> None:
@@ -127,26 +173,39 @@ class TeleopMapper:
             self.home_hand_pos = observation.position_m.copy()
             self.home_hand_quat = unit_quaternion(observation.quaternion_xyzw)
             self.home_palm_axes = self._palm_axes(observation)
+            self.home_jaw_roll_rad = observation.jaw_roll_rad
+            self.home_wrist_pitch_3d = observation.wrist_pitch_3d_rad
+            self.home_wrist_roll_3d = observation.wrist_roll_3d_rad
             if hasattr(self.sink, "robot_home_pose"):
                 self.home_robot_pos, self.home_robot_quat = self.sink.robot_home_pose()
             elif self.last_target is not None:
                 self.home_robot_pos = self.last_target.position_m.copy()
                 self.home_robot_quat = self.last_target.quaternion_xyzw.copy()
             self.filter.reset()
-            self._wrist_raw_reference.fill(0.0)
-            self._wrist_deltas.fill(0.0)
+            self._reset_wrist_state()
             self.last_raw_target_position_m = None
             self.state = TeleopState.TRACKING
 
     def _clamp_workspace(self, pos: np.ndarray) -> np.ndarray:
-        """Keep the target inside Cartesian and optional radial bounds."""
+        """Keep the target inside Cartesian and optional radial bounds while always admitting home_robot_pos."""
         bounds = self.mapper["workspace_m"]
-        out = np.clip(pos, bounds["min"], bounds["max"])
+        lo = np.asarray(bounds["min"], dtype=float).copy()
+        hi = np.asarray(bounds["max"], dtype=float).copy()
+        home = np.asarray(self.home_robot_pos, dtype=float)
+        if home.shape == (3,) and np.all(np.isfinite(home)):
+            lo = np.minimum(lo, home)
+            hi = np.maximum(hi, home)
+        out = np.clip(pos, lo, hi)
         if "workspace_radius_m" in self.mapper:
             r_min, r_max = self.mapper["workspace_radius_m"]
+            if home.shape == (3,) and np.all(np.isfinite(home)):
+                r_home = math.hypot(float(home[0]), float(home[1]))
+                r_min = min(float(r_min), r_home)
+                r_max = max(float(r_max), r_home)
             r = math.hypot(out[0], out[1])
             if r > 1e-6:
                 out[:2] *= float(np.clip(r, r_min, r_max)) / r
+        self.last_workspace_clamped = bool(np.linalg.norm(out - np.asarray(pos, dtype=float)) > 1e-6)
         return out
 
     @staticmethod
@@ -163,6 +222,7 @@ class TeleopMapper:
         if up_norm < 1e-6:
             return None
         up /= up_norm
+        side -= up * np.dot(up, side)
         side_norm = np.linalg.norm(side)
         if side_norm < 1e-6:
             return None
@@ -174,16 +234,37 @@ class TeleopMapper:
         if (pos is None or observation.quaternion_xyzw is None or
                 (observation.orientation_mode == "hybrid_palm_plane" and not observation.mp_ok)):
             self.samples.clear()
+            self._jaw_roll_samples.clear()
+            self._wrist_pitch_3d_samples.clear()
+            self._wrist_roll_3d_samples.clear()
             return
         quat = unit_quaternion(observation.quaternion_xyzw)
         self.samples.append((pos.copy(), quat))
+        self._jaw_roll_samples.append(
+            float(observation.jaw_roll_rad)
+            if observation.jaw_roll_rad is not None and math.isfinite(observation.jaw_roll_rad)
+            else None)
+        self._wrist_pitch_3d_samples.append(
+            float(observation.wrist_pitch_3d_rad)
+            if observation.wrist_pitch_3d_rad is not None and math.isfinite(observation.wrist_pitch_3d_rad)
+            else None)
+        self._wrist_roll_3d_samples.append(
+            float(observation.wrist_roll_3d_rad)
+            if observation.wrist_roll_3d_rad is not None and math.isfinite(observation.wrist_roll_3d_rad)
+            else None)
         if len(self.samples) > self.mapper["homing_frames"]:
             self.samples.pop(0)
+            self._jaw_roll_samples.pop(0)
+            self._wrist_pitch_3d_samples.pop(0)
+            self._wrist_roll_3d_samples.pop(0)
         positions = np.array([p for p, _ in self.samples])
         spread = float(np.max(np.linalg.norm(positions - np.median(positions, axis=0), axis=1)))
         angles = [math.degrees(quaternion_angle(q, self.samples[0][1])) for _, q in self.samples]
         if spread > self.mapper["homing_max_spread_m"] or max(angles) > self.mapper["homing_max_angle_deg"]:
             self.samples = [self.samples[-1]]
+            self._jaw_roll_samples = [self._jaw_roll_samples[-1]]
+            self._wrist_pitch_3d_samples = [self._wrist_pitch_3d_samples[-1]]
+            self._wrist_roll_3d_samples = [self._wrist_roll_3d_samples[-1]]
             return
         if len(self.samples) == self.mapper["homing_frames"]:
             self.home_hand_pos = np.median(positions, axis=0)
@@ -191,14 +272,28 @@ class TeleopMapper:
             aligned = [q if np.dot(q, reference) >= 0 else -q for _, q in self.samples]
             self.home_hand_quat = unit_quaternion(np.mean(aligned, axis=0))
             self.home_palm_axes = self._palm_axes(observation)
+            valid_jaw = [a for a in self._jaw_roll_samples if a is not None]
+            self.home_jaw_roll_rad = (
+                math.atan2(float(np.mean([math.sin(a) for a in valid_jaw])),
+                           float(np.mean([math.cos(a) for a in valid_jaw])))
+                if valid_jaw else None)
+            valid_p3d = [a for a in self._wrist_pitch_3d_samples if a is not None]
+            self.home_wrist_pitch_3d = (
+                math.atan2(float(np.mean([math.sin(a) for a in valid_p3d])),
+                           float(np.mean([math.cos(a) for a in valid_p3d])))
+                if valid_p3d else None)
+            valid_r3d = [a for a in self._wrist_roll_3d_samples if a is not None]
+            self.home_wrist_roll_3d = (
+                math.atan2(float(np.mean([math.sin(a) for a in valid_r3d])),
+                           float(np.mean([math.cos(a) for a in valid_r3d])))
+                if valid_r3d else None)
             if hasattr(self.sink, "robot_home_pose"):
                 self.home_robot_pos, self.home_robot_quat = self.sink.robot_home_pose()
             elif self.last_target is not None:
                 self.home_robot_pos = self.last_target.position_m.copy()
                 self.home_robot_quat = self.last_target.quaternion_xyzw.copy()
             self.filter.reset()
-            self._wrist_raw_reference.fill(0.0)
-            self._wrist_deltas.fill(0.0)
+            self._reset_wrist_state()
             self.state = TeleopState.TRACKING
 
     def update(self, observation: HandObservation, timestamp: float) -> RobotTarget | None:
@@ -215,12 +310,13 @@ class TeleopMapper:
                     self.home_hand_pos = observation.position_m.copy()
                     self.home_hand_quat = unit_quaternion(observation.quaternion_xyzw)
                     self.home_palm_axes = self._palm_axes(observation)
+                    self.home_jaw_roll_rad = observation.jaw_roll_rad
                     self.samples.clear()
+                    self._jaw_roll_samples.clear()
                     self.last_target = None
                     self.last_raw_target_position_m = None
                     self.filter.reset()
-                    self._wrist_raw_reference.fill(0.0)
-                    self._wrist_deltas.fill(0.0)
+                    self._reset_wrist_state()
                     self.state = TeleopState.TRACKING
                     self._calib_pose_since = None
             else:
@@ -237,6 +333,7 @@ class TeleopMapper:
                 self.sink.hold()
             return self.last_target
         if observation.position_m is None or self.home_hand_pos is None:
+            self._reset_wrist_state()
             if hasattr(self.sink, "hold"):
                 self.sink.hold()
             if self.last_target is not None:
@@ -250,51 +347,228 @@ class TeleopMapper:
         delta_pos[np.abs(delta_pos) < float(self.config["filters"].get("pos_deadzone_m", 0.004))] = 0.
         position = self.home_robot_pos + float(self.mapper["position_scale"]) * self.axis @ delta_pos
         position = self._clamp_workspace(position)
+        raw_ws_clamped = self.last_workspace_clamped
         self.last_raw_target_position_m = position.copy()
-        direct_pitch = bool(self.config.get("mujoco", {}).get("direct_wrist_pitch_joint", False))
-        direct_roll = bool(self.config.get("mujoco", {}).get("direct_wrist_roll_joint", False))
+        mj_cfg = self.config.get("mujoco", {})
+        lock_wrist_roll = bool(mj_cfg.get("lock_wrist_roll", False))
+        direct_pitch = bool(mj_cfg.get("direct_wrist_pitch_joint", False))
+        raw_direct_roll = bool(mj_cfg.get("direct_wrist_roll_joint", False))
+        direct_roll = raw_direct_roll and not lock_wrist_roll
         d_pitch = d_roll = None
-        if direct_pitch or direct_roll:
-            palm_axes = self._palm_axes(observation)
-            if palm_axes is not None and self.home_palm_axes is not None:
-                u0, s0 = self.home_palm_axes
-                u1, s1 = palm_axes
+        wrist_ori_mode = str(self.mapper.get("wrist_orientation_mode", "relative_frame")).lower()
+        use_relative_frame = (
+            wrist_ori_mode == "relative_frame"
+            and self.home_hand_quat is not None
+            and observation.quaternion_xyzw is not None
+        )
+        use_world_3d = (
+            wrist_ori_mode == "world_3d"
+            and observation.wrist_pitch_3d_rad is not None
+            and observation.wrist_roll_3d_rad is not None
+            and math.isfinite(observation.wrist_pitch_3d_rad)
+            and math.isfinite(observation.wrist_roll_3d_rad)
+        )
+        direct_wrist_active = direct_pitch or direct_roll or (raw_direct_roll and lock_wrist_roll)
+        if direct_wrist_active and (use_relative_frame or use_world_3d):
+            if use_relative_frame:
+                r_home = Rotation.from_quat(self.home_hand_quat).as_matrix()
+                r_hand = Rotation.from_quat(unit_quaternion(observation.quaternion_xyzw)).as_matrix()
+                r_rel = r_home.T @ r_hand
+                # R_rel = R_z(yaw) @ R_y(-pitch) @ R_x(roll) -> row 2 = [sin(p), cos(p)sin(r), cos(p)cos(r)].
+                p_rel = math.asin(float(np.clip(r_rel[2, 0], -1.0, 1.0)))
+                r_rel_angle = math.atan2(float(r_rel[2, 1]), float(r_rel[2, 2]))
+                pitch_abs_rad = abs(p_rel)
             else:
-                base_frame = Rotation.from_quat(self.home_hand_quat).as_matrix()
-                hand_frame = (Rotation.from_quat(unit_quaternion(observation.quaternion_xyzw)).as_matrix()
-                              if observation.quaternion_xyzw is not None else base_frame)
-                u0, s0 = base_frame[:, 0], base_frame[:, 1]
-                u1, s1 = hand_frame[:, 0], hand_frame[:, 1]
+                if self.home_wrist_pitch_3d is None:
+                    self.home_wrist_pitch_3d = float(observation.wrist_pitch_3d_rad)
+                if self.home_wrist_roll_3d is None:
+                    self.home_wrist_roll_3d = float(observation.wrist_roll_3d_rad)
+                if bool(self.mapper.get("absolute_wrist_angles", False)):
+                    p_diff = float(observation.wrist_pitch_3d_rad)
+                    r_diff = float(observation.wrist_roll_3d_rad)
+                else:
+                    p_diff = float(observation.wrist_pitch_3d_rad) - self.home_wrist_pitch_3d
+                    r_diff = float(observation.wrist_roll_3d_rad) - self.home_wrist_roll_3d
+                p_rel = math.atan2(math.sin(p_diff), math.cos(p_diff))
+                r_rel_angle = math.atan2(math.sin(r_diff), math.cos(r_diff))
+                pitch_abs_rad = abs(float(observation.wrist_pitch_3d_rad))
+
+            p_sign = float(self.mapper.get("wrist_pitch_sign", self.mapper.get("pitch_sign", 1.0)))
+            r_sign = float(self.mapper.get("wrist_roll_sign", self.mapper.get("roll_sign", 1.0)))
+            p_lim = math.radians(float(self.mapper.get("wrist_pitch_limit_deg", 87.0)))
+            r_lim = math.radians(float(self.mapper.get("wrist_roll_limit_deg", 110.0)))
+            default_ema = float(np.clip(self.mapper.get("wrist_angle_ema_alpha", 0.22), 0.05, 1.0))
+            p_ema = float(np.clip(self.mapper.get("wrist_pitch_ema_alpha", default_ema), 0.05, 1.0))
+            r_ema = float(np.clip(self.mapper.get("wrist_roll_ema_alpha", default_ema), 0.05, 1.0))
+            default_db = float(max(0.0, self.mapper.get("wrist_deadzone_deg", 4.0)))
+            p_db_rad = math.radians(float(max(0.0, self.mapper.get("wrist_pitch_deadzone_deg", default_db))))
+            r_db_rad = math.radians(float(max(0.0, self.mapper.get("wrist_roll_deadzone_deg", default_db))))
+
             if direct_pitch:
-                elev = np.arctan2(u1[1], np.hypot(u1[0], u1[2]))
-                elev_base = np.arctan2(u0[1], np.hypot(u0[0], u0[2]))
-                d_pitch = float(np.clip(
-                    (elev - elev_base) * float(self.mapper.get("pitch_scale", 1.0))
+                # Apply pitch deadzone BEFORE scaling so crossing the threshold starts smoothly at 0 deg.
+                p_signed = p_rel * p_sign
+                p_excess = 0.0 if abs(p_signed) <= p_db_rad else p_signed - math.copysign(p_db_rad, p_signed)
+                db_p = float(np.clip(p_excess * float(self.mapper.get("pitch_scale", 1.0)), -p_lim, p_lim))
+                prev_p = float(self._wrist_deltas[0])
+                cand_p = prev_p + p_ema * (db_p - prev_p)
+                p_hold_band = min(0.35 * p_db_rad, math.radians(0.8))
+                if prev_p != 0.0 and abs(db_p - prev_p) < p_hold_band and abs(db_p) > 1e-6:
+                    cand_p = prev_p
+                p_step = float(self._wrist_step[0])
+                if math.isfinite(p_step):
+                    cand_p = float(np.clip(cand_p, prev_p - p_step, prev_p + p_step))
+                cand_p = float(np.clip(cand_p, -p_lim, p_lim))
+                self._wrist_deltas[0] = cand_p
+                d_pitch = cand_p
+            else:
+                d_pitch = None
+
+            if direct_roll:
+                # Apply roll deadzone BEFORE scaling so crossing 10 deg starts smoothly at 0 deg (no step jump).
+                r_signed = r_rel_angle * r_sign
+                r_excess = 0.0 if abs(r_signed) <= r_db_rad else r_signed - math.copysign(r_db_rad, r_signed)
+                db_r = float(np.clip(r_excess * float(self.mapper.get("roll_scale", 1.0)), -r_lim, r_lim))
+                high_p_deg = float(self.mapper.get("wrist_roll_high_pitch_deg", 70.0))
+                gimbal_hold_deg = float(self.mapper.get("wrist_roll_gimbal_hold_deg", 78.0))
+                abs_p_deg = math.degrees(pitch_abs_rad)
+                prev_r = float(self._wrist_deltas[1])
+                if use_relative_frame and abs_p_deg > gimbal_hold_deg:
+                    # Freeze roll near +/-90 deg pitch gimbal singularity.
+                    cand_r = prev_r
+                else:
+                    r_alpha = r_ema
+                    if abs_p_deg > high_p_deg:
+                        r_alpha = r_ema * max(0.15, 1.0 - (abs_p_deg - high_p_deg) / 25.0)
+                    cand_r = prev_r + r_alpha * (db_r - prev_r)
+                    r_hold_band = min(0.35 * r_db_rad, math.radians(0.8))
+                    if prev_r != 0.0 and abs(db_r - prev_r) < r_hold_band and abs(db_r) > 1e-6:
+                        cand_r = prev_r
+                    r_step = float(self._wrist_step[1])
+                    if math.isfinite(r_step):
+                        cand_r = float(np.clip(cand_r, prev_r - r_step, prev_r + r_step))
+                    cand_r = float(np.clip(cand_r, -r_lim, r_lim))
+                self._wrist_deltas[1] = cand_r
+                d_roll = cand_r
+            elif lock_wrist_roll:
+                self._wrist_raw_reference[1] = 0.0
+                self._wrist_deltas[1] = 0.0
+                d_roll = 0.0
+            else:
+                d_roll = None
+            quaternion = self.home_robot_quat.copy()
+        elif direct_wrist_active:
+            jaw_angle = observation.jaw_roll_rad
+            use_jaw_roll = direct_roll and jaw_angle is not None and math.isfinite(jaw_angle)
+            if observation.quaternion_xyzw is not None and self.home_hand_quat is not None:
+                home = Rotation.from_quat(self.home_hand_quat)
+                hand = Rotation.from_quat(unit_quaternion(observation.quaternion_xyzw))
+                base, current = home.as_matrix(), hand.as_matrix()
+                u0, s0 = base[:, 0], base[:, 1]
+                u, side = current[:, 0], current[:, 1]
+                have_axes = True
+            else:
+                axes = self._palm_axes(observation)
+                have_axes = axes is not None and self.home_palm_axes is not None
+                if have_axes:
+                    u0, s0 = self.home_palm_axes
+                    u, side = axes
+            pitch_limit = float(self.mapper.get("max_pitch_rad", 1.25))
+            roll_limit = float(self.mapper.get("max_roll_rad", 2.60))
+            raw_pitch: float | None = None
+            raw_roll: float | None = None
+            if have_axes:
+                # Camera +Y points down. Roll about the palm axis preserves elevation.
+                pitch = (math.atan2(u0[1], math.hypot(u0[0], u0[2]))
+                         - math.atan2(u[1], math.hypot(u[0], u[2])))
+                raw_pitch = float(np.clip(
+                    pitch * float(self.mapper.get("pitch_scale", 1.0))
                     * float(self.mapper.get("pitch_sign", 1.0)),
-                    -float(self.mapper.get("max_pitch_rad", 1.25)),
-                    float(self.mapper.get("max_pitch_rad", 1.25))))
-            if direct_roll:
-                roll_now = np.arctan2(s1[1], s1[0])
-                roll_base = np.arctan2(s0[1], s0[0])
-                roll = np.arctan2(np.sin(roll_now - roll_base),
-                                  np.cos(roll_now - roll_base))
-                d_roll = float(np.clip(
-                    roll * float(self.mapper.get("roll_scale", 1.0))
+                    -pitch_limit, pitch_limit))
+                if direct_roll and not use_jaw_roll:
+                    # Remove camera heading before undoing the shortest elevation swing.
+                    # A single diagonal swing leaves geometric twist after yaw + pitch.
+                    previous = self._prev_roll_rad or 0.0
+                    roll = previous
+                    if min(math.hypot(u0[0], u0[2]), math.hypot(u[0], u[2])) > 1e-5:
+                        yaw = math.atan2(u[0], u[2]) - math.atan2(u0[0], u[2])
+                        unyaw = Rotation.from_rotvec([0., -yaw, 0.])
+                        u_level, side_level = unyaw.apply([u, side])
+                    else:
+                        u_level, side_level = u, side
+                    axis = np.cross(u_level, u0)
+                    cosine = float(np.dot(u_level, u0))
+                    if cosine > -1.0 + 1e-7:
+                        # Rodrigues' shortest-arc formula, including parallel axes.
+                        cross = np.cross(axis, side_level)
+                        unpitched = side_level + cross + np.cross(axis, cross) / (1.0 + cosine)
+                        angle = math.atan2(np.dot(unpitched, np.cross(u0, s0)), np.dot(unpitched, s0))
+                        roll = previous + math.remainder(angle - previous, 2.0 * math.pi)
+                    self._prev_roll_rad = roll
+                    raw_roll = float(np.clip(
+                        roll * float(self.mapper.get("roll_scale", 1.0))
+                        * float(self.mapper.get("roll_sign", 1.0)),
+                        -roll_limit, roll_limit))
+            if use_jaw_roll:
+                # A closed claw can hide the direction throughout homing.
+                if self.home_jaw_roll_rad is None:
+                    self.home_jaw_roll_rad = jaw_angle
+                diff = jaw_angle - self.home_jaw_roll_rad
+                jaw_diff = math.atan2(math.sin(diff), math.cos(diff))
+                raw_roll = float(np.clip(
+                    jaw_diff * float(self.mapper.get("roll_scale", 1.0))
                     * float(self.mapper.get("roll_sign", 1.0)),
-                    -float(self.mapper.get("max_roll_rad", 1.57)),
-                    float(self.mapper.get("max_roll_rad", 1.57))))
-            raw = np.array([0.0 if d_pitch is None else d_pitch,
-                            0.0 if d_roll is None else d_roll], dtype=np.float32)
-            deadzone = float(self.mapper.get("wrist_deadzone_rad", 0.04))
-            raw[np.abs(raw) < deadzone] = 0.0
-            changed = np.abs(raw - self._wrist_raw_reference) >= deadzone
-            self._wrist_raw_reference[changed] = raw[changed]
-            alpha = float(self.mapper.get("wrist_smooth_alpha", 0.25))
-            self._wrist_deltas += alpha * (self._wrist_raw_reference - self._wrist_deltas)
+                    -roll_limit, roll_limit))
             if direct_pitch:
-                d_pitch = float(self._wrist_deltas[0])
+                if raw_pitch is not None:
+                    pitch_db = float(self._wrist_deadzone[0])
+                    deadbanded_pitch = (
+                        0.0 if abs(raw_pitch) <= pitch_db
+                        else raw_pitch - math.copysign(pitch_db, raw_pitch))
+                    self._wrist_raw_reference[0] = deadbanded_pitch
+                else:
+                    deadbanded_pitch = float(self._wrist_raw_reference[0])
+                smooth_pitch = float(np.clip(
+                    self._pitch_one_euro.update(deadbanded_pitch, timestamp),
+                    -pitch_limit, pitch_limit))
+                pitch_step_limit = float(self._wrist_step[0])
+                if math.isfinite(pitch_step_limit):
+                    prev_p_delta = float(self._wrist_deltas[0])
+                    smooth_pitch = float(np.clip(
+                        smooth_pitch,
+                        prev_p_delta - pitch_step_limit,
+                        prev_p_delta + pitch_step_limit))
+                self._wrist_deltas[0] = smooth_pitch
+                d_pitch = smooth_pitch
+            else:
+                d_pitch = None
             if direct_roll:
-                d_roll = float(self._wrist_deltas[1])
+                if raw_roll is not None:
+                    self._roll_window.append(raw_roll)
+                    roll = median(self._roll_window)
+                    roll_db = float(self._wrist_deadzone[1])
+                    # Fade in above the deadband and retain 1:1 angles beyond twice its width.
+                    if roll_db > 0.0 and abs(roll) < 2.0 * roll_db:
+                        fraction = max(0.0, abs(roll) / roll_db - 1.0)
+                        roll *= fraction ** 2 * (3.0 - 2.0 * fraction)
+                    self._wrist_raw_reference[1] = roll
+                smooth_roll = float(np.clip(
+                    self._roll_one_euro.update(float(self._wrist_raw_reference[1]), timestamp),
+                    -roll_limit, roll_limit))
+                roll_step_limit = float(self._wrist_step[1])
+                if math.isfinite(roll_step_limit):
+                    prev_r_delta = float(self._wrist_deltas[1])
+                    smooth_roll = float(np.clip(
+                        smooth_roll,
+                        prev_r_delta - roll_step_limit,
+                        prev_r_delta + roll_step_limit))
+                self._wrist_deltas[1] = smooth_roll
+                d_roll = smooth_roll
+            elif lock_wrist_roll:
+                self._wrist_raw_reference[1] = 0.0
+                self._wrist_deltas[1] = 0.0
+                d_roll = 0.0
+            else:
+                d_roll = None
             quaternion = self.home_robot_quat.copy()
         elif self.mapper["lock_wrist_orientation"]:
             quaternion = self.home_robot_quat.copy()
@@ -302,25 +576,37 @@ class TeleopMapper:
             home_hand = Rotation.from_quat(self.home_hand_quat)
             hand = (Rotation.from_quat(unit_quaternion(observation.quaternion_xyzw))
                     if observation.quaternion_xyzw is not None else home_hand)
-            relative = home_hand.inv() * hand
-            rotvec = relative.as_rotvec() * float(self.mapper["rot_scale"])
-            mapped = self.axis @ Rotation.from_rotvec(rotvec).as_matrix() @ self.axis.T
-            euler = Rotation.from_matrix(mapped).as_euler("xyz")
-            enabled = self.mapper["rotation_axes_enabled"]
-            limit = math.radians(float(self.mapper["max_wrist_angle_deg"]))
-            euler = np.array([np.clip(a, -limit, limit) if active else 0.
-                              for a, active in zip(euler, enabled)])
-            quaternion = (Rotation.from_quat(self.home_robot_quat) *
-                          Rotation.from_euler("xyz", euler)).as_quat()
+            r_cam_delta = hand * home_hand.inv()
+            r_robot_delta = Rotation.from_matrix(
+                self.axis @ r_cam_delta.as_matrix() @ self.axis.T)
+            rotvec = r_robot_delta.as_rotvec() * float(self.mapper["rot_scale"])
+            enabled = np.asarray(self.mapper.get("rotation_axes_enabled", [True, True, True]), dtype=bool)
+            rotvec[~enabled] = 0.0
+            limit = math.radians(float(self.mapper.get("max_wrist_angle_deg", 175.0)))
+            norm = float(np.linalg.norm(rotvec))
+            if norm > limit > 0.0:
+                rotvec *= limit / norm
+            r_robot_delta_clamped = Rotation.from_rotvec(rotvec)
+            quaternion = (r_robot_delta_clamped *
+                          Rotation.from_quat(self.home_robot_quat)).as_quat()
         pose = self.filter.update(position, quaternion, timestamp)
         safe_position = self._clamp_workspace(pose.position_m)
-        legacy_gripper = self.gripper.update(observation.gesture_raw)
-        gripper = (float(np.clip(observation.gripper_close, 0.0, 1.0))
-                   if self.config.get("gesture", {}).get("continuous_gripper", False)
-                   and observation.gripper_close is not None else legacy_gripper)
+        self.last_workspace_clamped = bool(raw_ws_clamped or self.last_workspace_clamped)
+        if observation.gripper_close is not None:
+            gripper_close = float(np.clip(observation.gripper_close, 0.0, 1.0))
+            gripper: str | float = gripper_close
+            self.gripper.state = "CLOSE" if gripper_close > 0.5 else "OPEN"
+        elif self.last_target is not None:
+            gripper = self.last_target.gripper
+            gripper_close = (float(gripper)
+                             if isinstance(gripper, (int, float, np.floating))
+                             else self.last_target.gripper_close)
+        else:
+            gripper_close = 0.0
+            gripper = 0.0
         target = RobotTarget(safe_position, pose.quaternion_xyzw, gripper, timestamp,
                              wrist_pitch_delta=d_pitch, wrist_roll_delta=d_roll,
-                             gripper_close=gripper if isinstance(gripper, float) else None)
+                             gripper_close=gripper_close)
         self.last_target = target
         self.sink.send(target)
         return target

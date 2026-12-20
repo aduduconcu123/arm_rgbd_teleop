@@ -60,7 +60,7 @@ class RealSenseDepthCamera:
         try:
             import pyrealsense2 as rs
         except ImportError as exc:
-            raise RuntimeError("Install pyrealsense2 to use the D435") from exc
+            raise RuntimeError("Install pyrealsense2 to use the RealSense camera") from exc
         self.rs = rs
         camera_config = camera_config or {}
         self.depth_config = depth_config or {}
@@ -71,9 +71,21 @@ class RealSenseDepthCamera:
         height = int(camera_config.get("height", 480))
         fps = int(camera_config.get("fps", 30))
         self.timeout_ms = int(camera_config.get("wait_timeout_ms", 2000))
+        self._color_is_rgb = False
         self.config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
         self.config.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
-        self.profile = self.pipeline.start(self.config)
+        try:
+            self.profile = self.pipeline.start(self.config)
+        except RuntimeError:
+            self.config = rs.config()
+            self.config.enable_stream(rs.stream.color, width, height, rs.format.rgb8, fps)
+            self.config.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
+            self.profile = self.pipeline.start(self.config)
+            self._color_is_rgb = True
+        try:
+            self.device_name = self.profile.get_device().get_info(rs.camera_info.name)
+        except (RuntimeError, TypeError):
+            self.device_name = "RealSense"
         self._stopped = False
         self.align = rs.align(rs.stream.color)
         self.depth_to_disparity = rs.disparity_transform(True)
@@ -83,6 +95,21 @@ class RealSenseDepthCamera:
         self.hole_filling = rs.hole_filling_filter()
         try:
             self.spatial.set_option(rs.option.filter_magnitude, 1)
+            if "sdk_spatial_magnitude" in self.depth_config:
+                self.spatial.set_option(
+                    rs.option.filter_magnitude,
+                    float(self.depth_config["sdk_spatial_magnitude"]),
+                )
+            if "sdk_spatial_alpha" in self.depth_config:
+                self.spatial.set_option(
+                    rs.option.filter_smooth_alpha,
+                    float(self.depth_config["sdk_spatial_alpha"]),
+                )
+            if "sdk_spatial_delta" in self.depth_config:
+                self.spatial.set_option(
+                    rs.option.filter_smooth_delta,
+                    float(self.depth_config["sdk_spatial_delta"]),
+                )
         except (RuntimeError, TypeError):
             pass
         for sensor in self.profile.get_device().query_sensors():
@@ -98,10 +125,18 @@ class RealSenseDepthCamera:
         try:
             self.temporal.set_option(rs.option.filter_smooth_alpha,
                                      float(self.depth_config.get("sdk_temporal_alpha", 0.75)))
+            if "sdk_temporal_delta" in self.depth_config:
+                self.temporal.set_option(
+                    rs.option.filter_smooth_delta,
+                    float(self.depth_config["sdk_temporal_delta"]),
+                )
         except (RuntimeError, TypeError):
             pass
         try:
-            self.temporal.set_option(rs.option.holes_fill, 0)
+            self.temporal.set_option(
+                rs.option.holes_fill,
+                float(self.depth_config.get("sdk_temporal_holes_fill", 0)),
+            )
         except (AttributeError, RuntimeError, TypeError):
             pass
         self.depth_scale = self.profile.get_device().first_depth_sensor().get_depth_scale()
@@ -158,6 +193,8 @@ class RealSenseDepthCamera:
             depth = np.where(np.isfinite(depth) & (depth > 0) &
                              (depth >= low) & (depth <= high), depth, 0).astype(np.float32)
         color = np.asanyarray(color_frame.get_data()).copy()
+        if self._color_is_rgb:
+            color = cv2.cvtColor(color, cv2.COLOR_RGB2BGR)
         self.last_frame_id = int(color_frame.get_frame_number())
         self.last_capture_monotonic = capture_time
         self.last_depth_processing_ms = (time.perf_counter() - depth_started) * 1000.0
@@ -172,6 +209,12 @@ class RealSenseDepthCamera:
             filtered = self.temporal.process(filtered)
         filtered = self.disparity_to_depth.process(filtered)
         if self.depth_config.get("sdk_hole_filling", False):
+            mode = str(self.depth_config.get("sdk_hole_filling_mode", "nearest")).lower()
+            mode_value = {"fill_from_left": 0, "nearest": 2, "farthest": 1}.get(mode, 2)
+            try:
+                self.hole_filling.set_option(self.rs.option.holes_fill, mode_value)
+            except (RuntimeError, TypeError):
+                pass
             filtered = self.hole_filling.process(filtered)
         return filtered.as_frameset()
 

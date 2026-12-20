@@ -7,11 +7,16 @@ camera:
   flip_horizontal: false
   flip_vertical: false
 depth:
-  z_min: 0.25
-  z_max: 0.85
-  sdk_spatial: false
+  z_min: 0.18
+  z_max: 0.90
+  sdk_spatial: true
+  sdk_spatial_magnitude: 2
+  sdk_spatial_alpha: 0.5
+  sdk_spatial_delta: 20
   sdk_temporal: true
-  sdk_temporal_alpha: 0.75  # Favor the current frame to limit motion lag.
+  sdk_temporal_alpha: 0.30  # Deeper temporal smoothing to hold Z steady for high-precision TCP.
+  sdk_temporal_delta: 20
+  sdk_temporal_holes_fill: 0
   sdk_hole_filling: false  # Do not copy background depth across finger edges.
   opencv_filter: median
   opencv_kernel: 3
@@ -30,8 +35,11 @@ segmentation:
   min_hand_area_px: 1000
   max_component_area_ratio: 0.30
   max_jump_px: 110
-  max_depth_jump_m: 0.10
+  max_depth_jump_m: 0.04
   lock_reacquire_frames: 3
+  reacquire_blend_frames: 4
+  reacquire_blend_alpha: 0.20
+  position_median_window: 5
   search_width: 320
   search_height: 240
   track_input_size: 256
@@ -42,12 +50,20 @@ segmentation:
   roi_velocity_damping: 0.65
   depth_jump_miss_gain: 0.35
   depth_jump_max_scale: 2.0
-  landmark_2d_ema_alpha: 0.55
+  landmark_2d_ema_alpha: 0.30
+  world_landmark_ema_alpha: 0.65
   max_num_hands: 1
   low_light_clahe: false
   low_light_threshold: 65
   palm_core_fraction: 0.55
-  palm_min_valid_pixels: 15
+  palm_min_valid_pixels: 18
+  depth_anchor_radius_px: 12
+  depth_anchor_min_valid_pixels: 8
+  depth_gate_m: 0.035
+  depth_gate_min_pixels: 8
+  depth_glitch_m: 0.030
+  depth_glitch_hold_frames: 4
+  depth_percentile: 30
   palm_mad_sigma: 3.0
   palm_min_inlier_delta_m: 0.006
   palm_max_inlier_delta_m: 0.04
@@ -55,23 +71,29 @@ segmentation:
   closing_kernel_px: 5
   min_component_extent: 0.16
   max_component_aspect: 4.0
+gripper:
+  mode: bounding_sphere  # bounding_sphere (fist=0.0, open=1.0) or pinch (legacy claw)
+  sphere_closed_ratio: 0.62
+  sphere_open_ratio: 1.02
+  sphere_weight: 0.45
+  curl_closed_cos: -0.15
+  curl_open_cos: 0.80
+  lock_unlock_delta: 0.09
+  lock_deadband: 0.03
+  max_gripper_rate_per_s: 1.2
+  lock_time_s: 0.25
+  ema_alpha: 0.15
+  deadzone: 0.03
 gesture:
   continuous_gripper: true
-  grip_open_threshold: 0.20
-  grip_close_threshold: 0.80
-  grip_ema_alpha: 0.30
+  claw_open_ratio: 0.80
+  claw_close_ratio: 0.36
+  claw_pitch_down_close_bonus: 0.05
+  grip_close_alpha: 0.50
+  grip_ema_alpha: 0.35
   grip_deadzone: 0.02
-  grip_curl_weight: 0.65  # Balance bend angle and wrist-to-tip extension.
-  grip_extension_close_ratio: 1.15
-  grip_extension_open_ratio: 1.75
-  grip_curl_close: 0.20
-  grip_curl_open: 0.45
-  grip_alpha: 0.65
-  close_solidity: 0.80
-  open_solidity: 0.75
-  defect_depth_ratio: 0.35
-  close_max_defects: 1
-  open_min_defects: 2
+  grip_release_hysteresis: 0.06
+  grip_release_frames: 2
 orientation:
   mode: hybrid_palm_plane  # hybrid_palm_plane, pca_3d, or none
   target_hand: null  # Set Right or Left to lock teleop to one hand.
@@ -85,29 +107,31 @@ orientation:
   landmark_input_width: 224
   landmark_async: false
   landmark_cache_frames: 2
+  jaw_min_span_px: 12.0
   fusion_min_landmarks: 4
   fusion_max_depth_spread_m: 0.08
   fusion_max_angle_deg: 25.0
-  fusion_alpha: 0.20
+  fusion_alpha: 0.0
+  wrist_filter_alpha: 0.18
 debug:
   show_overlay: false  # Toggle ROI, skeleton, and palm core with v.
 filters:
-  position_deadzone_m: 0.005  # Robot target soft deadzone, meters.
-  pos_deadzone_m: 0.005  # Hand displacement deadzone, meters.
+  position_deadzone_m: 0.0035  # 3.5 mm soft deadzone: blocks micro-jitter while preserving fine positioning.
+  pos_deadzone_m: 0.0035  # Hand displacement deadzone, meters.
   rot_deadzone_deg: 1.0
   rotation_deadzone_deg: 1.0
-  min_cutoff: 1.1
-  beta: 1.8
+  min_cutoff: 0.45
+  beta: 0.15
   d_cutoff: 1.0
-  slerp_alpha: 0.60
-  slerp_fast_alpha: 0.95
+  slerp_alpha: 0.45
+  slerp_fast_alpha: 0.85
   slerp_fast_angle_deg: 15.0
   rotation_outlier_deg: 90.0
   rotation_outlier_reacquire_frames: 1
   rotation_outlier_consistency_deg: 25.0
   rotation_reacquire_max_deg: 180.0
-  max_step_m: 0.04
-  max_rot_step_deg: 180.0
+  max_step_m: 0.010
+  max_rot_step_deg: 120.0
   gripper_debounce_frames: 2
 vertical_motion:
   displacement_threshold_m: 0.012
@@ -119,20 +143,42 @@ mapper:
   calib_auto: false
   calib_auto_hold_s: 0.0
   pitch_only_wrist: false
-  pitch_scale: 1.0
-  max_pitch_rad: 1.25
-  pitch_sign: -1.0
-  roll_scale: 1.0
-  max_roll_rad: 1.57
+  wrist_orientation_mode: relative_frame  # relative_frame (R_rel = R_home.T @ R_hand), world_3d, or jaw_2d
+  absolute_wrist_angles: false
+  wrist_pitch_sign: 1.0
+  wrist_roll_sign: 1.0
+  wrist_angle_ema_alpha: 0.22
+  wrist_pitch_ema_alpha: 0.22
+  wrist_roll_ema_alpha: 0.14
+  wrist_deadzone_deg: 4.0
+  wrist_pitch_deadzone_deg: 3.5
+  wrist_roll_deadzone_deg: 10.0
+  wrist_pitch_limit_deg: 80.0
+  wrist_roll_limit_deg: 110.0
+  wrist_roll_high_pitch_deg: 70.0
+  pitch_scale: 1.55
+  max_pitch_rad: 1.05
+  pitch_sign: 1.0
+  pitch_deadzone_rad: 0.05
+  pitch_min_cutoff: 0.90
+  pitch_beta: 1.40
+  pitch_d_cutoff: 1.0
+  pitch_max_step_rad: 0.14
+  roll_scale: 1.35
+  max_roll_rad: 2.60
   roll_sign: 1.0
+  roll_deadzone_rad: 0.04
+  roll_min_cutoff: 0.85
+  roll_beta: 1.40
+  roll_d_cutoff: 1.0
+  roll_max_step_rad: 0.16
   wrist_deadzone_rad: 0.04
-  wrist_smooth_alpha: 0.25
   homing_frames: 5
   homing_max_spread_m: 0.025
   homing_max_angle_deg: 18.0
-  position_scale: 1.8
+  position_scale: 1.2
   rot_scale: 1.0
-  max_wrist_angle_deg: 175.0
+  max_wrist_angle_deg: 150.0
   camera_preset: front_facing
   axis_presets:
     front_facing: [[0, 0, -1], [1, 0, 0], [0, -1, 0]]
@@ -141,20 +187,87 @@ mapper:
   home_position_m: [0.30, 0.0, 0.25]
   home_quaternion_xyzw: [0.0, 0.0, 0.0, 1.0]
   workspace_m:
-    min: [-0.60, -0.60, -0.05]
-    max: [0.65, 0.60, 0.75]
-  workspace_radius_m: [0.12, 0.52]
-  rotation_axes_enabled: [false, false, false]
+    min: [-0.40, -0.35, 0.06]
+    max: [0.45, 0.35, 0.55]
+  workspace_radius_m: [0.15, 0.40]
+  rotation_axes_enabled: [true, true, true]
   lock_wrist_orientation: false
 mujoco:
   model_path: ~/ReBot_Arm_DigitalTwin_RS/rebotarm_ros2_RS/src/rebotarm_mujoco_rs/models/rs_grasp_scene.xml
   position_only: false
-  max_dq_rad: 0.20
+  max_dq_rad: 0.35
   wrist_bind_joints: []
   direct_wrist_pitch_joint: true
   wrist_pitch_joint_index: 3
   direct_wrist_roll_joint: true
   wrist_roll_joint_index: 5
+  lock_wrist_roll: false
+  wrist_roll_home_rad: 0.0
   locked_joint_indices: [4]
-  damping: 0.07
-  max_joint_step: 0.12
+  compensate_arm_pitch: true
+  damping: 0.04
+  damping_min: 0.055
+  damping_max: 0.18
+  singularity_sigma_threshold: 0.10
+  posture_weight: 0.004
+  step_continuity_weight: 0.008
+  ik_max_iters: 16
+  ik_pos_tol_m: 0.0015
+  max_branch_jump_rad: 0.45
+  max_joint_step: 0.18
+  max_wrist_step: 0.35
+  max_pitch_step: 0.14
+  joint_kp: [200.0, 220.0, 200.0, 75.0, 90.0, 38.0]
+  joint_kd: [14.0, 16.0, 14.0, 5.2, 6.5, 2.8]
+  goal_smooth_alpha: [0.55, 0.55, 0.55, 0.45, 0.45, 0.45]
+  # Match real B601-RS URDF one-sided limits on J2/J3 (>= 0 rad) and stay clear of straight-elbow singularity.
+  joint_limits_rad:
+    - [-2.75, 2.75]
+    - [0.0, 2.55]
+    - [0.0, 2.55]
+    - [-1.52, 1.52]
+    - [-1.52, 1.52]
+    - [-3.09, 3.09]
+b601_rs:
+  # Real Seeed reBot Arm B601-RS over SocketCAN (1 Mbps): IDs 1..6 = arm joints, ID 7 = gripper.
+  channel: can0
+  feedback_id: 253  # 0xFD host feedback ID
+  can_timeout_ms: 0
+  arm_motor_ids: [1, 2, 3, 4, 5, 6]
+  arm_motor_models: ["rs-06", "rs-06", "rs-06", "rs-00", "rs-00", "rs-00"]
+  enable_gripper: true
+  gripper_motor_id: 7
+  gripper_motor_model: "rs-00"
+  joint_signs: [1, 1, 1, 1, 1, 1]
+  joint_offsets_rad: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  enabled_joints: [true, true, true, true, true, true]
+  joint_limits_rad:
+    - [-2.75, 2.75]
+    - [0.0, 3.10]
+    - [0.0, 3.10]
+    - [-1.54, 1.54]
+    - [-1.54, 1.54]
+    - [-3.10, 3.10]
+  control_hz: 125.0
+  # High-precision smooth startup angular speed (~10 deg/s); press '+' / ']' live to adjust (+5 deg/s).
+  max_speed_deg_s: 10.0
+  min_speed_deg_s: 5.0
+  max_speed_ceiling_deg_s: 90.0
+  max_accel_deg_s2: 60.0
+  max_ik_jump_rad: 0.45
+  max_step_rad: 0.03
+  mit_kp: [80.0, 150.0, 150.0, 50.0, 50.0, 50.0]
+  mit_kd: [5.0, 10.0, 10.0, 5.0, 4.0, 4.0]
+  use_gravity_feedforward: true
+  gravity_scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+  gravity_torque_limit_nm: [10.0, 24.0, 18.0, 6.0, 4.0, 2.0]
+  gripper_open_rad: 5.0
+  gripper_close_rad: 0.0
+  gripper_mit_kp: 20.0
+  gripper_mit_kd: 2.0
+  gripper_max_speed_rad_s: 3.5
+  safe_home_on_exit: true
+  safe_home_speed_deg_s: 20.0
+  safe_home_tolerance_deg: 2.5
+  safe_home_timeout_s: 12.0
+  release_torque_on_exit: true
