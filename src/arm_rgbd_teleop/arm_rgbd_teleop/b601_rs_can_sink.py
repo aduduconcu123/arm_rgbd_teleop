@@ -419,6 +419,8 @@ class B601RsCanSink(RobotCommandSink):
             )
         if self.joint_offsets_rad.shape != (6,) or not np.all(np.isfinite(self.joint_offsets_rad)):
             raise ValueError("b601_rs.joint_offsets_rad must be 6 finite numbers")
+        self.joint_offsets_rad = self.joint_offsets_rad.copy()
+        self.auto_zero_j6_at_startup = bool(self.cfg.get("auto_zero_j6_at_startup", False))
         self.enabled_joints = np.asarray(
             self.cfg.get("enabled_joints", [True, True, True, True, True, True]), dtype=bool
         )
@@ -737,6 +739,15 @@ class B601RsCanSink(RobotCommandSink):
                     "Hay kiem tra nguon 48V va xoa loi truoc khi van hanh!"
                 )
             motor_arm_q[idx] = info.position_rad
+
+        # Tùy chọn tự lấy góc encoder J6 thực tế lúc bật ở Base làm gốc 0.0 độ (tare runtime, không hardcode offset).
+        if self.auto_zero_j6_at_startup:
+            raw_j6 = float(motor_arm_q[5])
+            self.joint_offsets_rad[5] = raw_j6
+            print(
+                f"[B601-RS] Auto-zero J6 at startup: encoder={raw_j6:+.3f} rad "
+                f"({math.degrees(raw_j6):+.1f} deg) -> tare = 0.0 deg (Base)"
+            )
 
         urdf_q = self._motor_to_urdf_arm(motor_arm_q)
         for idx in range(6):

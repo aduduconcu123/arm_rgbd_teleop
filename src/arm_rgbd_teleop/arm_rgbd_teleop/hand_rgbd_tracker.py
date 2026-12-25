@@ -14,6 +14,7 @@ from scipy.spatial.transform import Rotation
 
 from .camera_depth import CameraIntrinsics
 from .filters import QuaternionStabilizer, quaternion_angle, quaternion_slerp
+from .pose_decoupler import PoseDecoupler
 
 
 # Lưu toàn bộ kết quả ước lượng bàn tay trong 1 frame (vị trí 3D, hướng, kẹp, dữ liệu debug).
@@ -59,6 +60,9 @@ class HandObservation:
     pitch_z_hold_active: bool = False
     orientation_edge_clipped: bool = False
     orientation_frozen: bool = False
+    pos_untrusted: bool = False
+    rot_lock_active: bool = False
+    sphere_holding: bool = False
     claw_ratio: float | None = None
     claw_thumb_tip_uv: tuple[float, float] | None = None
     claw_four_tips_uv: tuple[float, float] | None = None
@@ -471,6 +475,7 @@ class HandRGBDTracker:
         self._frozen_orient: tuple[np.ndarray, float | None, float | None, float | None] | None = None
         self._orient_safe_streak: int = 0
         self._prev_mp_ok: bool = False
+        self._pose_decoupler = PoseDecoupler(config.get("pose_decoupler", {}))
         grip_cfg = config.get("gripper", {})
         self._pc_radius_open_m = float(grip_cfg.get("rescue_open_radius_m", 0.095))
         self._pc_radius_closed_m = float(grip_cfg.get("rescue_closed_radius_m", 0.052))
@@ -701,6 +706,13 @@ class HandRGBDTracker:
         self._z_pitch_offset = 0.0
         self._pitch_z_hist.clear()
         self._pitch_z_settle_since = None
+        if hasattr(self, "_pose_decoupler"):
+            self._pose_decoupler.reset_home(None)
+
+    # Lấy mốc Home mới cho PoseDecoupler 4 lớp (lưu ref_palm_size từ khung xương hiện tại khi bấm 'h').
+    def reset_pose_decoupler_home(self) -> None:
+        if hasattr(self, "_pose_decoupler"):
+            self._pose_decoupler.reset_home(self._last_world_landmarks)
 
     # Xóa trạng thái đóng băng hướng khi chạm mép ảnh (Edge-Margin Orientation Freeze).
     def _reset_edge_orient_freeze(self) -> None:
@@ -2111,13 +2123,49 @@ class HandRGBDTracker:
                 self.previous_rotation = out.quaternion_xyzw.copy()
             # Chống gãy góc khi tay chạm mép khung hình hoặc tụt mp_ok (rollback về 2–3 frame sạch gần nhất).
             self._apply_edge_orientation_freeze(out, color_bgr.shape[0], color_bgr.shape[1])
-            # Áp dụng Pitch-Z-Hold SAU bước orientation (đã có quaternion hiện tại) và SAU lọc EMA/Median của Z.
-            z_out_m, z_hold_active = self._apply_pitch_z_hold(
-                float(out.position_m[2]), out.quaternion_xyzw, start
-            )
-            out.position_m = out.position_m.copy()
-            out.position_m[2] = np.float32(z_out_m)
-            out.pitch_z_hold_active = z_hold_active
+            # Tách vị trí 3D khỏi xoay/cụp cổ tay bằng PoseDecoupler 4 lớp (tắt Pitch-Z-Hold 1 trục khi bật để tránh trùng).
+            if self._pose_decoupler.enabled:
+                cur_pitch_deg: float | None = None
+                cur_roll_deg: float | None = None
+                if out.quaternion_xyzw is not None and np.all(np.isfinite(out.quaternion_xyzw)):
+                    r_mat = Rotation.from_quat(out.quaternion_xyzw).as_matrix()
+                    x_fwd = r_mat[:, 0]
+                    cur_pitch_deg = math.degrees(math.atan2(-float(x_fwd[1]), -float(x_fwd[2])))
+                    if out.jaw_roll_rad is not None and math.isfinite(out.jaw_roll_rad):
+                        cur_roll_deg = math.degrees(float(out.jaw_roll_rad))
+                    else:
+                        cur_roll_deg = math.degrees(math.atan2(float(r_mat[1, 1]), float(r_mat[0, 1])))
+                elif self._last_world_landmarks is not None and self._last_world_landmarks.shape == (21, 3):
+                    v_fwd = np.mean(self._last_world_landmarks[[5, 9, 13, 17]], axis=0) - self._last_world_landmarks[0]
+                    if float(np.linalg.norm(v_fwd)) > 1e-6:
+                        cur_pitch_deg = math.degrees(math.atan2(-float(v_fwd[1]), -float(v_fwd[2])))
+                    if out.jaw_roll_rad is not None and math.isfinite(out.jaw_roll_rad):
+                        cur_roll_deg = math.degrees(float(out.jaw_roll_rad))
+                dec = self._pose_decoupler.update(
+                    p_palm_cam=out.position_m,
+                    world_landmarks=self._last_world_landmarks,
+                    pitch_deg=cur_pitch_deg,
+                    roll_deg=cur_roll_deg,
+                    timestamp=start,
+                    mp_ok=out.mp_ok,
+                    orientation_edge_clipped=out.orientation_edge_clipped,
+                )
+                out.position_m = dec.position_m.astype(np.float32)
+                out.pos_untrusted = dec.pos_untrusted
+                out.rot_lock_active = dec.rot_lock_active
+                out.sphere_holding = dec.sphere_holding
+                out.pitch_z_hold_active = False
+            else:
+                # Áp dụng Pitch-Z-Hold SAU bước orientation (đã có quaternion hiện tại) và SAU lọc EMA/Median của Z.
+                z_out_m, z_hold_active = self._apply_pitch_z_hold(
+                    float(out.position_m[2]), out.quaternion_xyzw, start
+                )
+                out.position_m = out.position_m.copy()
+                out.position_m[2] = np.float32(z_out_m)
+                out.pitch_z_hold_active = z_hold_active
+                out.pos_untrusted = False
+                out.rot_lock_active = False
+                out.sphere_holding = False
         else:
             self._landmarks = None
             self._last_mp_points = None

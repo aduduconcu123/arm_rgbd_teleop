@@ -87,6 +87,21 @@ segmentation:
   closing_kernel_px: 5
   min_component_extent: 0.16
   max_component_aspect: 4.0
+pose_decoupler:
+  enabled: true
+  pivot_gain: 1.0
+  pivot_max_offset_m: 0.065
+  pivot_offset_ema_alpha: 0.35
+  shape_gate_enabled: true
+  shape_ratio_min: 0.70
+  shape_ratio_max: 1.35
+  rot_lock_enabled: true
+  rot_lock_enter_deg_s: 32.0
+  rot_lock_max_hand_speed_m_s: 0.045
+  rot_lock_exit_deg_s: 12.0
+  rot_lock_settle_s: 0.08
+  rot_lock_breakout_m: 0.020
+  sphere_deadband_m: 0.010
 gripper:
   mode: claw_4f  # claw_4f (4-finger + thumb occlusion-aware), bounding_sphere, or pinch
   claw_4f_closed_ratio: 0.42
@@ -218,6 +233,18 @@ mapper:
   auto_pause_on_loss_s: 0.6  # Auto-transition TRACKING -> PAUSED after continuous hand loss to prevent chasing old home.
   position_scale: 1.25
   position_scale_xyz: [1.2, 1.2, 1.65]
+  adaptive_scaling_enabled: true
+  adaptive_x_fixed_scale: 1.35
+  adaptive_scale_min: 0.90
+  adaptive_scale_max: 1.85
+  adaptive_speed_low_m_s: 0.05
+  adaptive_speed_high_m_s: 0.18
+  adaptive_speed_median_window: 4
+  adaptive_gain_ramp_up_per_s: 1.5
+  adaptive_gain_ramp_down_per_s: 4.5
+  adaptive_z_boost: 1.25
+  adaptive_grasp_precision_factor: 0.75
+  adaptive_max_step_m: 0.035
   rot_scale: 1.0
   max_wrist_angle_deg: 150.0
   camera_preset: front_facing
@@ -238,14 +265,16 @@ mujoco:
   ik_solver: mink
   mink_solver: daqp
   mink_iters: 10
-  mink_dt: 0.035
-  mink_damping: 0.005
+  mink_dt: 0.025
+  mink_damping: 0.015
   mink_pos_cost: 5.0
   mink_pitch_cost: 0.25
   mink_posture_cost: 0.015
   mink_posture_j2_j3_rad: [0.85, 1.25]
-  mink_j5_slack_deg: 0.0
-  mink_collision_avoidance: true
+  mink_j5_slack_deg: 12.0
+  mink_j5_posture_cost: 0.30
+  mink_vel_limit_rad_s: 2.5
+  mink_collision_avoidance: false
   mink_collision_min_dist_m: 0.02
   position_only: false
   max_dq_rad: 0.35
@@ -293,6 +322,7 @@ b601_rs:
   gripper_motor_model: "rs-00"
   joint_signs: [1, 1, 1, 1, 1, 1]
   joint_offsets_rad: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  auto_zero_j6_at_startup: true
   enabled_joints: [true, true, true, true, true, true]
   joint_limits_rad:
     - [-2.75, 2.75]
@@ -327,19 +357,29 @@ b601_rs:
 sim_overrides:
   # Pure MuJoCo simulation overrides (--sim-mujoco only; NEVER applied to --b601-rs or --leader-3215).
   segmentation:
-    landmark_2d_ema_alpha: 0.75
-    depth_ema_alpha: 0.75
-    position_median_window: 3
+    landmark_2d_ema_alpha: 0.85
+    depth_ema_alpha: 0.85
+    position_median_window: 1
+  pose_decoupler:
+    sphere_deadband_m: 0.008
+    rot_lock_enter_deg_s: 32.0
+    rot_lock_max_hand_speed_m_s: 0.045
+    rot_lock_breakout_m: 0.020
+    rot_lock_exit_deg_s: 12.0
+    rot_lock_settle_s: 0.08
   filters:
-    max_step_m: 0.12
-    min_cutoff: 2.0
-    beta: 2.5
+    max_step_m: 0.18
+    min_cutoff: 3.5
+    beta: 4.5
   mujoco:
+    mink_dt: 0.025
+    mink_iters: 10
+    mink_vel_limit_rad_s: 3.5
     max_dq_rad: 1.0
     max_joint_step: 0.60
-    max_pitch_step: 0.55
-    max_wrist_step: 0.80
+    max_pitch_step: 0.35
+    max_wrist_step: 0.50
     max_branch_jump_rad: 0.90
-    goal_smooth_alpha: [1.0, 1.0, 1.0, 0.95, 0.95, 0.95]
-    joint_kp: [320.0, 350.0, 320.0, 120.0, 140.0, 70.0]
-    joint_kd: [18.0, 20.0, 18.0, 7.0, 8.0, 4.0]
+    goal_smooth_alpha: [0.95, 0.95, 0.95, 0.55, 0.55, 0.55]
+    joint_kp: [320.0, 350.0, 320.0, 85.0, 100.0, 45.0]
+    joint_kd: [18.0, 20.0, 18.0, 6.2, 7.0, 3.2]

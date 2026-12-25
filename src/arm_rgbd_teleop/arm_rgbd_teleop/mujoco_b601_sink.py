@@ -215,7 +215,7 @@ class MujocoB601Sink(RobotCommandSink):
         for index, joint in enumerate(self.arm_joint_ids):
             if self.model.jnt_limited[joint]:
                 lo, hi = self.model.jnt_range[joint]
-                margin = min(0.05, 0.25 * (hi - lo))
+                margin = min(0.02, 0.25 * (hi - lo))
                 lower[index] = min(lo + margin, float(self.home_qpos[index]))
                 upper[index] = max(hi - margin, float(self.home_qpos[index]))
         cfg_limits = config.get("joint_limits_rad")
@@ -296,15 +296,17 @@ class MujocoB601Sink(RobotCommandSink):
                 frozen_dofs.append(d_roll)
         frozen_dofs.sort()
 
-        # Warm-start từ qpos hiện tại; đưa tạm J6 về góc home trong QP để trục pitch cục bộ TCP luôn khớp J4.
+        # Warm-start từ qpos hiện tại; đưa tạm J6 về 0.0 rad trong QP để trục pitch cục bộ [0, 1, 0] của site TCP
+        # luôn trùng khớp 100% với trục J4 dù home_qpos[5] đang ở góc bất kỳ (rồi gán lại roll_target sau QP).
         q_full = self.data.qpos.copy()
         q_arm = np.clip(initial.copy(), lower, upper)
         for idx in locked:
             if idx == 4 and not j5_hard_locked:
                 continue
             q_arm[idx] = float(np.clip(self.home_qpos[idx], lower[idx], upper[idx]))
+        qp_roll_zero = float(np.clip(0.0, lower[roll], upper[roll]))
         if direct_roll or lock_roll:
-            q_arm[roll] = float(np.clip(self.home_qpos[roll], lower[roll], upper[roll]))
+            q_arm[roll] = qp_roll_zero
         q_full[self.arm_qpos] = q_arm
         self._mink_cfg.update(q_full)
 
@@ -344,7 +346,7 @@ class MujocoB601Sink(RobotCommandSink):
         elif direct_pitch and pitch not in locked:
             posture_weights[self.arm_dof[pitch]] = float(config.get("mink_pitch_posture_cost", 0.35))
         if not j5_hard_locked and j5_slack_rad > 1e-9:
-            posture_weights[self.arm_dof[4]] = 0.25
+            posture_weights[self.arm_dof[4]] = float(config.get("mink_j5_posture_cost", 0.30))
 
         posture_q = q_full.copy()
         posture_q[self.arm_qpos[0]] = float(initial[0])
@@ -361,12 +363,13 @@ class MujocoB601Sink(RobotCommandSink):
         posture_task = mink.PostureTask(model=self.model, cost=posture_weights, gain=posture_gain)
         posture_task.set_target(posture_q)
 
-        # Limits: ConfigurationLimit (áp trực tiếp lower/upper có lề 0.05 rad + joint_limits_rad lên 6 khớp tay,
+        # Limits: ConfigurationLimit (áp trực tiếp lower/upper có lề 0.02 rad + joint_limits_rad lên 6 khớp tay,
         # không làm rỗng dải khớp trượt gripper [0, 0.05] m) + VelocityLimit + CollisionAvoidanceLimit.
         cfg_limit = mink.ConfigurationLimit(model=self.model, gain=0.95, min_distance_from_limits=0.0)
         cfg_limit.lower[self.arm_qpos] = lower
         cfg_limit.upper[self.arm_qpos] = upper
         limits: list = [cfg_limit]
+        mink_vel_floor = max(0.5, float(config.get("mink_vel_limit_rad_s", 2.5)))
         vel_map: dict[str, float] = {}
         for jid in range(self.model.njnt):
             jtype = int(self.model.jnt_type[jid])
@@ -378,13 +381,14 @@ class MujocoB601Sink(RobotCommandSink):
             if jid in self.arm_joint_ids:
                 arm_i = self.arm_joint_ids.index(jid)
                 if arm_i == pitch:
-                    vel_map[jname] = max(2.5, pitch_step / dt)
+                    # Giữ J4 êm hơn J1–J3 để cổ tay cụp/ngẩng mượt, không giật theo mink_vel_limit_rad_s.
+                    vel_map[jname] = min(mink_vel_floor, max(2.0, pitch_step / dt))
                 elif arm_i == roll and (direct_roll or lock_roll):
                     vel_map[jname] = 0.0
                 elif arm_i in locked and not (arm_i == 4 and not j5_hard_locked):
                     vel_map[jname] = 0.0
                 else:
-                    vel_map[jname] = max(2.5, max_step / dt)
+                    vel_map[jname] = max(mink_vel_floor, max_step / dt)
             else:
                 vel_map[jname] = 0.0
         if vel_map:
@@ -408,6 +412,8 @@ class MujocoB601Sink(RobotCommandSink):
         pitch_delta = float(target.wrist_pitch_delta or 0.0)
         q_ref_pitch = self.home_qpos.copy()
         q_ref_pitch[pitch] = float(np.clip(self.home_qpos[pitch] + pitch_delta, lower[pitch], upper[pitch]))
+        if direct_roll or lock_roll:
+            q_ref_pitch[roll] = qp_roll_zero
         q_step_lo = np.maximum(lower, initial - max_step)
         q_step_hi = np.minimum(upper, initial + max_step)
         q_step_lo[pitch] = max(lower[pitch], initial[pitch] - pitch_step)
@@ -448,14 +454,20 @@ class MujocoB601Sink(RobotCommandSink):
                     continue
                 q_iter[idx] = float(np.clip(self.home_qpos[idx], lower[idx], upper[idx]))
             if direct_roll or lock_roll:
-                q_iter[roll] = float(np.clip(self.home_qpos[roll], lower[roll], upper[roll]))
+                q_iter[roll] = qp_roll_zero
             q_next_full = q_full.copy()
             q_next_full[self.arm_qpos] = q_iter
             self._mink_cfg.update(q_next_full)
 
             cur_err = float(np.linalg.norm(target.position_m - self._mink_cfg.data.site_xpos[self.site_id]))
             if cur_err < min(pos_tol_m, 0.001):
-                break
+                if not use_frame_pitch:
+                    break
+                r_cur = self._mink_cfg.data.site_xmat[self.site_id].reshape(3, 3)
+                rot_vec = Rotation.from_matrix(r_cur.T @ r_des).as_rotvec()
+                pitch_err_rad = abs(float(np.dot(rot_vec, self._mink_local_pitch_axis)))
+                if pitch_err_rad < 0.015:
+                    break
 
         q_out = self._mink_cfg.q[self.arm_qpos].copy()
         q_out = np.clip(q_out, q_step_lo, q_step_hi)
@@ -736,7 +748,10 @@ class MujocoB601Sink(RobotCommandSink):
     def _step_sim(self, goal: np.ndarray, gripper: str | float) -> None:
         """Advance a held goal while compensating motor torque for gravity."""
         ik_cfg = getattr(self, "ik_config", {})
-        locked = ik_cfg.get("locked_joint_indices", ())
+        locked = set(int(i) for i in ik_cfg.get("locked_joint_indices", ()))
+        if (str(ik_cfg.get("ik_solver", "mink")).strip().lower() == "mink"
+                and float(ik_cfg.get("mink_j5_slack_deg", 0.0)) > 1e-6):
+            locked.discard(4)
         alpha_cfg = ik_cfg.get("goal_smooth_alpha", (0.55, 0.55, 0.55, 0.45, 0.45, 0.45))
         if isinstance(alpha_cfg, (int, float, np.floating)):
             a = float(alpha_cfg)

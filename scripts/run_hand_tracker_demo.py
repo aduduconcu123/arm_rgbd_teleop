@@ -335,6 +335,7 @@ def main() -> None:
         config.setdefault("segmentation", {}).update(sim_ovr.get("segmentation", {}))
         config.setdefault("filters", {}).update(sim_ovr.get("filters", {}))
         config.setdefault("mujoco", {}).update(sim_ovr.get("mujoco", {}))
+        config.setdefault("pose_decoupler", {}).update(sim_ovr.get("pose_decoupler", {}))
         print("[SIM MODE] Fast real-time tracking enabled (speed limit unlocked; B601-RS hardware limits untouched)")
     camera = tracker = log_file = None
     sink = None
@@ -476,24 +477,19 @@ def main() -> None:
                 raw_r_txt = f" rawR={raw_r_val:+.0f}d" if raw_r_val is not None else ""
                 z_hold_tag = " [Z:HOLD-P]" if getattr(obs, "pitch_z_hold_active", False) else ""
                 edge_hold_tag = " [EDGE-HOLD]" if getattr(obs, "orientation_frozen", False) else ""
+                pos_tags = "".join(
+                    f" [{tag}]" for tag, on in (
+                        ("POS:UNTRUST", bool(getattr(obs, "pos_untrusted", False))),
+                        ("POS:LOCK-3D", bool(getattr(obs, "rot_lock_active", False))),
+                        ("POS:SPHERE", bool(getattr(obs, "sphere_holding", False))),
+                    ) if on
+                )
                 status = (f"{mapper.state.value} ({hand_status}) | Open:{grip_open_txt} [{filt_tag}] | "
-                          f"Claw:{claw_txt} | Thumb:{thumb_tag} | P:{pitch}d R:{roll}d "
-                          f"[{roll_tag}{raw_r_txt}]{z_hold_tag}{edge_hold_tag} | FPS:{fps:.1f}")
-                if sink is not None:
-                    joints, _ = sink.telemetry_snapshot()
-                    if use_b601_rs:
-                        status += (
-                            f" | J1:{np.degrees(joints[0]):+.0f} J2:{np.degrees(joints[1]):+.0f} "
-                            f"J3:{np.degrees(joints[2]):+.0f} J4:{np.degrees(joints[3]):+.0f} J6:{np.degrees(joints[5]):+.0f}"
-                        )
-                    else:
-                        status += f" | J4:{np.degrees(joints[3]):+.1f} J6:{np.degrees(joints[5]):+.1f}"
-                    if hasattr(sink, "leader_status_summary"):
-                        status += f" | {sink.leader_status_summary()}"
+                          f"Thumb:{thumb_tag} | P:{pitch}d R:{roll}d [{roll_tag}{raw_r_txt}] | FPS:{fps:.1f}")
                 if mapper.state.value == "HOMING":
                     status += f" | Home {len(mapper.samples)}/{mapper.mapper['homing_frames']}"
                 status_color = (0, 0, 255) if mapper.hand_lost else ((255, 240, 100) if is_rescue else (0, 255, 255))
-                label(rgb, status, 10, 50, status_color, 0.45)
+                label(rgb, status, 10, 48, status_color, 0.44)
                 ik_diag = sink.ik_diagnostics() if (sink is not None and hasattr(sink, "ik_diagnostics")) else {}
                 raw_z_txt = f"{obs.raw_position_m[2]:.3f}" if obs.raw_position_m is not None else "--"
                 flt_z_txt = f"{obs.position_m[2]:.3f}" if obs.position_m is not None else "--"
@@ -503,6 +499,9 @@ def main() -> None:
                 ws_flag = bool(getattr(mapper, "last_workspace_clamped", False))
                 flags_str = " ".join(
                     tag for tag, on in (
+                        ("POS:UNTRUST", bool(getattr(obs, "pos_untrusted", False))),
+                        ("POS:LOCK-3D", bool(getattr(obs, "rot_lock_active", False))),
+                        ("POS:SPHERE", bool(getattr(obs, "sphere_holding", False))),
                         ("EDGE-HOLD", bool(getattr(obs, "orientation_frozen", False) or getattr(obs, "orientation_edge_clipped", False))),
                         ("Z:HOLD-P", bool(getattr(obs, "pitch_z_hold_active", False))),
                         ("WS_CLAMP", ws_flag),
@@ -510,15 +509,14 @@ def main() -> None:
                         ("IK_GUARD", bool(ik_diag.get("ik_jump_rejected", False) or ik_diag.get("branch_rejected", False))),
                     ) if on
                 )
-                if use_b601_rs or tracker.debug_overlay:
-                    diag_line = (
-                        f"Zraw:{raw_z_txt}m Zflt:{flt_z_txt}m | TCPerr:{tcp_err_mm:.1f}mm "
-                        f"| MaxDQ:{max_dq_s:.1f}d/s"
-                    )
+                if sink is not None or tracker.debug_overlay:
+                    spd_txt = (f" | Speed:{sink.max_speed_deg_s:.0f}d/s"
+                               if (sink is not None and hasattr(sink, "max_speed_deg_s")) else "")
+                    diag_line = f"TCPerr:{tcp_err_mm:.1f}mm{spd_txt} | Z:{flt_z_txt}m"
                     if flags_str:
                         diag_line += f" | [{flags_str}]"
                     diag_color = (0, 165, 255) if flags_str else (180, 255, 180)
-                    label(rgb, diag_line, 10, 72, diag_color, 0.43)
+                    label(rgb, diag_line, 10, 70, diag_color, 0.43)
                 if tracker.debug_overlay:
                     grip_text = f"{obs.gripper_close:.2f}" if obs.gripper_close is not None else "--"
                     claw_text = f"{obs.claw_ratio:.2f}" if obs.claw_ratio is not None else "--"
@@ -547,6 +545,7 @@ def main() -> None:
                 break
             if key == ord("h"):
                 tracker.reset_pitch_z_offset()
+                tracker.reset_pose_decoupler_home()
                 mapper.start_homing()
             elif key == ord("t"):
                 if use_b601_rs and hasattr(sink, "release_torque"):

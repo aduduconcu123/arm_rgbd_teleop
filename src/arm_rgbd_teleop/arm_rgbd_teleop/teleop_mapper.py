@@ -115,6 +115,31 @@ class TeleopMapper:
         self._roll_hard_locked = False
         self._roll_reanchor_on_next = False
         self._reset_wrist_state()
+        self._reset_adaptive_state()
+
+    def _reset_adaptive_state(
+        self,
+        hand_pos: np.ndarray | None = None,
+        robot_pos: np.ndarray | None = None,
+    ) -> None:
+        """Reset Safe Velocity-Adaptive Incremental Scaling state on Home/Clutch/Reset."""
+        self._adapt_prev_hand_pos: np.ndarray | None = (
+            None if hand_pos is None else np.asarray(hand_pos, dtype=float).copy()
+        )
+        self._adapt_prev_time: float | None = None
+        med_win = max(1, int(self.mapper.get("adaptive_speed_median_window", 4)))
+        self._adapt_speed_buf: deque[float] = deque(maxlen=med_win)
+        self._adapt_gain: float = float(self.mapper.get("adaptive_scale_min", 0.90))
+        self._adapt_last_gain: float = self._adapt_gain
+        self._adapt_target_accum: np.ndarray = (
+            self.home_robot_pos.copy()
+            if robot_pos is None else np.asarray(robot_pos, dtype=float).copy()
+        )
+
+    @property
+    def adaptive_gain(self) -> float:
+        """Latest effective gain applied by Velocity-Adaptive Incremental Scaling."""
+        return float(self._adapt_last_gain)
 
     @property
     def roll_lock_state(self) -> str:
@@ -182,6 +207,7 @@ class TeleopMapper:
         self._calib_pose_since = None
         self._roll_hard_locked = False
         self._reset_wrist_state()
+        self._reset_adaptive_state(hand_pos=None, robot_pos=self.home_robot_pos)
         self.filter.reset()
         self.gripper = GripperHysteresis(self.config["filters"]["gripper_debounce_frames"])
 
@@ -205,6 +231,7 @@ class TeleopMapper:
         self.home_wrist_roll_3d = None
         self.filter.reset()
         self._reset_wrist_state()
+        self._reset_adaptive_state(hand_pos=None, robot_pos=self.home_robot_pos)
         self.state = TeleopState.HOMING
 
     def toggle_clutch(self, observation: HandObservation | None = None) -> None:
@@ -232,6 +259,7 @@ class TeleopMapper:
                 self.home_robot_quat = self.last_target.quaternion_xyzw.copy()
             self.filter.reset()
             self._reset_wrist_state()
+            self._reset_adaptive_state(hand_pos=self.home_hand_pos, robot_pos=self.home_robot_pos)
             self._hand_lost_since = None
             self.last_raw_target_position_m = None
             self.state = TeleopState.TRACKING
@@ -345,6 +373,7 @@ class TeleopMapper:
                 self.home_robot_quat = self.last_target.quaternion_xyzw.copy()
             self.filter.reset()
             self._reset_wrist_state()
+            self._reset_adaptive_state(hand_pos=self.home_hand_pos, robot_pos=self.home_robot_pos)
             self.state = TeleopState.TRACKING
 
     def update(self, observation: HandObservation, timestamp: float) -> RobotTarget | None:
@@ -373,6 +402,7 @@ class TeleopMapper:
                     self.last_raw_target_position_m = None
                     self.filter.reset()
                     self._reset_wrist_state()
+                    self._reset_adaptive_state(hand_pos=self.home_hand_pos, robot_pos=self.home_robot_pos)
                     self.state = TeleopState.TRACKING
                     self._calib_pose_since = None
             else:
@@ -393,6 +423,9 @@ class TeleopMapper:
             self._prev_hand_time_for_roll = None
             self._prev_pitch_for_roll = None
             self._roll_unlock_streak = 0
+            self._adapt_prev_hand_pos = None
+            self._adapt_prev_time = None
+            self._adapt_speed_buf.clear()
             if self._hand_lost_since is None:
                 self._hand_lost_since = timestamp
             auto_pause_s = float(self.mapper.get("auto_pause_on_loss_s", 0.6))
@@ -409,15 +442,85 @@ class TeleopMapper:
                                    self.last_target.gripper_close)
             return None
         self._hand_lost_since = None
-        delta_pos = observation.position_m - self.home_hand_pos
-        delta_pos[np.abs(delta_pos) < float(self.config["filters"].get("pos_deadzone_m", 0.004))] = 0.
-        pos_scale_xyz = self.mapper.get("position_scale_xyz")
-        if pos_scale_xyz is not None and len(pos_scale_xyz) == 3:
-            scale_vec = np.asarray(pos_scale_xyz, dtype=float)
+        if bool(self.mapper.get("adaptive_scaling_enabled", False)):
+            p_hand_cur = np.asarray(observation.position_m, dtype=float)
+            if self._adapt_target_accum is None:
+                self._adapt_target_accum = self.home_robot_pos.copy()
+            scale_min = float(self.mapper.get("adaptive_scale_min", 0.90))
+            scale_max = float(self.mapper.get("adaptive_scale_max", 1.85))
+            v_low = float(self.mapper.get("adaptive_speed_low_m_s", 0.05))
+            v_high = float(self.mapper.get("adaptive_speed_high_m_s", 0.18))
+            med_win = max(1, int(self.mapper.get("adaptive_speed_median_window", 4)))
+            if self._adapt_speed_buf.maxlen != med_win:
+                self._adapt_speed_buf = deque(self._adapt_speed_buf, maxlen=med_win)
+            ramp_up = max(0.05, float(self.mapper.get("adaptive_gain_ramp_up_per_s", 1.5)))
+            ramp_down = max(0.05, float(self.mapper.get("adaptive_gain_ramp_down_per_s", 4.5)))
+            x_fixed_scale = float(self.mapper.get("adaptive_x_fixed_scale", 1.35))
+            z_boost = float(self.mapper.get("adaptive_z_boost", 1.25))
+            prec_factor = float(self.mapper.get("adaptive_grasp_precision_factor", 0.75))
+            max_step_m = max(0.005, float(self.mapper.get("adaptive_max_step_m", 0.035)))
+
+            if self._adapt_prev_hand_pos is None:
+                self._adapt_prev_hand_pos = p_hand_cur.copy()
+                self._adapt_prev_time = float(timestamp)
+                position = self._clamp_workspace(self._adapt_target_accum)
+            else:
+                dp_hand = p_hand_cur - self._adapt_prev_hand_pos
+                dt_adapt = (
+                    float(np.clip(float(timestamp) - self._adapt_prev_time, 0.01, 0.20))
+                    if self._adapt_prev_time is not None else 0.04
+                )
+                if float(np.linalg.norm(dp_hand)) <= 1e-12:
+                    # Tay đứng yên trong quả cầu vùng chết -> p_target_accum đứng yên tuyệt đối 0.000 mm.
+                    self._adapt_speed_buf.append(0.0)
+                    self._adapt_gain = max(scale_min, self._adapt_gain - ramp_down * dt_adapt)
+                    self._adapt_last_gain = float(self._adapt_gain)
+                    self._adapt_prev_time = float(timestamp)
+                    position = self._clamp_workspace(self._adapt_target_accum)
+                else:
+                    d_rob = self.axis @ dp_hand
+                    # Tính tốc độ CHỈ từ 2 trục 2D sạch (Y trái/phải, Z lên/xuống) -> miễn nhiễm 100% nhiễu depth X.
+                    v_yz = math.hypot(float(d_rob[1]), float(d_rob[2])) / dt_adapt
+                    self._adapt_speed_buf.append(v_yz)
+                    v_med = float(np.median(np.asarray(self._adapt_speed_buf, dtype=float)))
+                    t_norm = float(np.clip((v_med - v_low) / max(v_high - v_low, 1e-6), 0.0, 1.0))
+                    s = t_norm * t_norm * (3.0 - 2.0 * t_norm)
+                    target_gain = scale_min + (scale_max - scale_min) * s
+                    # Ramp-up chậm mượt, ramp-down nhanh khi phanh tay để không vọt lố.
+                    if target_gain > self._adapt_gain:
+                        self._adapt_gain = min(target_gain, self._adapt_gain + ramp_up * dt_adapt)
+                    else:
+                        self._adapt_gain = max(target_gain, self._adapt_gain - ramp_down * dt_adapt)
+                    if observation.gripper is not None:
+                        grip_open = float(observation.gripper)
+                    elif observation.gripper_close is not None:
+                        grip_open = 1.0 - float(observation.gripper_close)
+                    else:
+                        grip_open = 1.0
+                    in_precision = bool(grip_open < 0.75 or float(self._adapt_target_accum[2]) < 0.24)
+                    eff_gain = self._adapt_gain * prec_factor if in_precision else self._adapt_gain
+                    self._adapt_last_gain = float(eff_gain)
+                    # Trục X (từ depth) LUÔN dùng scale cố định x_fixed_scale (giảm nhẹ 0.85 khi gắp), không nhân eff_gain.
+                    x_scale = x_fixed_scale * (0.85 if in_precision else 1.0)
+                    d_x = float(np.clip(x_scale * float(d_rob[0]), -max_step_m, max_step_m))
+                    d_y = float(np.clip(eff_gain * float(d_rob[1]), -max_step_m, max_step_m))
+                    d_z = float(np.clip(eff_gain * z_boost * float(d_rob[2]), -max_step_m, max_step_m))
+                    self._adapt_target_accum = self._clamp_workspace(
+                        self._adapt_target_accum + np.array([d_x, d_y, d_z], dtype=float)
+                    )
+                    self._adapt_prev_hand_pos = p_hand_cur.copy()
+                    self._adapt_prev_time = float(timestamp)
+                    position = self._adapt_target_accum.copy()
         else:
-            scale_vec = np.full(3, float(self.mapper.get("position_scale", 1.0)), dtype=float)
-        position = self.home_robot_pos + scale_vec * (self.axis @ delta_pos)
-        position = self._clamp_workspace(position)
+            delta_pos = observation.position_m - self.home_hand_pos
+            delta_pos[np.abs(delta_pos) < float(self.config["filters"].get("pos_deadzone_m", 0.004))] = 0.
+            pos_scale_xyz = self.mapper.get("position_scale_xyz")
+            if pos_scale_xyz is not None and len(pos_scale_xyz) == 3:
+                scale_vec = np.asarray(pos_scale_xyz, dtype=float)
+            else:
+                scale_vec = np.full(3, float(self.mapper.get("position_scale", 1.0)), dtype=float)
+            position = self.home_robot_pos + scale_vec * (self.axis @ delta_pos)
+            position = self._clamp_workspace(position)
         raw_ws_clamped = self.last_workspace_clamped
         self.last_raw_target_position_m = position.copy()
         mj_cfg = self.config.get("mujoco", {})
