@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 
+# Lưu thông số nội tại (tiêu cự fx/fy và tâm ảnh ppx/ppy) của camera màu đã căn chỉnh.
 @dataclass(frozen=True)
 class CameraIntrinsics:
     """Pinhole intrinsics for the aligned color image."""
@@ -20,6 +21,7 @@ class CameraIntrinsics:
     ppy: float
 
 
+# Lọc nhiễu ảnh độ sâu (đơn vị mét) bằng OpenCV mà không làm lệch biên vật thể.
 def preprocess_depth(depth_m: np.ndarray, config: dict) -> np.ndarray:
     """Denoise valid metric depth without moving foreground boundaries."""
     depth = np.asarray(depth_m, dtype=np.float32)
@@ -29,6 +31,7 @@ def preprocess_depth(depth_m: np.ndarray, config: dict) -> np.ndarray:
     work = np.where(valid, depth, 0).astype(np.float32)
     method = config.get("opencv_filter", "none")
     kernel = int(config.get("opencv_kernel", 5)) | 1
+    # Lọc làm mượt bằng median hoặc bilateral và chỉ giữ điểm sai lệch trong ngưỡng an toàn.
     if method == "median":
         # Replace isolated invalid samples only in the filter input; preserve the output mask.
         near_valid = cv2.dilate(work, np.ones((3, 3), np.uint8))
@@ -41,6 +44,7 @@ def preprocess_depth(depth_m: np.ndarray, config: dict) -> np.ndarray:
     if method != "none":
         max_delta = float(config.get("max_filter_delta_m", 0.03))
         work = np.where(valid & (np.abs(candidate - work) <= max_delta), candidate, work)
+    # Vá các lỗ khuyết nhỏ trên vùng độ sâu bằng phép đóng hình thái học và inpaint.
     if config.get("morphological_closing", True) and not config.get("sdk_hole_filling", False):
         closed = cv2.morphologyEx(valid.astype(np.uint8), cv2.MORPH_CLOSE,
                                   np.ones((3, 3), np.uint8)).astype(bool)
@@ -53,9 +57,11 @@ def preprocess_depth(depth_m: np.ndarray, config: dict) -> np.ndarray:
     return np.maximum(work, 0).astype(np.float32)
 
 
+# Quản lý thu ảnh RGB-D từ Intel RealSense, căn chỉnh Depth-Color và chạy bộ lọc hậu xử lý.
 class RealSenseDepthCamera:
     """Capture 640x480 color and depth at 30 FPS and align depth to color."""
 
+    # Khởi tạo pipeline RealSense, cấu hình luồng ảnh, bộ lọc SDK và luồng đọc nền.
     def __init__(self, camera_config: dict | None = None, depth_config: dict | None = None):
         try:
             import pyrealsense2 as rs
@@ -72,6 +78,7 @@ class RealSenseDepthCamera:
         fps = int(camera_config.get("fps", 30))
         self.timeout_ms = int(camera_config.get("wait_timeout_ms", 2000))
         self._color_is_rgb = False
+        # Mở luồng màu + độ sâu ở định dạng BGR8 (tự chuyển sang RGB8 nếu camera như D405 yêu cầu).
         self.config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
         self.config.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
         try:
@@ -87,6 +94,7 @@ class RealSenseDepthCamera:
         except (RuntimeError, TypeError):
             self.device_name = "RealSense"
         self._stopped = False
+        # Khởi tạo bộ căn chỉnh Depth sang Color và các bộ lọc Spatial/Temporal/Hole Filling của SDK.
         self.align = rs.align(rs.stream.color)
         self.depth_to_disparity = rs.disparity_transform(True)
         self.disparity_to_depth = rs.disparity_transform(False)
@@ -112,6 +120,7 @@ class RealSenseDepthCamera:
                 )
         except (RuntimeError, TypeError):
             pass
+        # Tối ưu cảm biến giảm độ trễ (tắt ưu tiên auto-exposure và đặt hàng đợi 1 frame).
         for sensor in self.profile.get_device().query_sensors():
             for opt, val in (
                 (rs.option.auto_exposure_priority, 0),
@@ -153,10 +162,12 @@ class RealSenseDepthCamera:
         # The first frame after pipeline start can take ~1 s (USB/auto-exposure warm-up).
         self._first_frame_timeout_ms = max(self.timeout_ms, 5000)
         self._got_first_frame = False
+        # Khởi chạy luồng nền liên tục lấy frame mới nhất để không làm nghẽn vòng xử lý chính.
         if self._threaded:
             self._thread = threading.Thread(target=self._capture_loop, name="realsense_capture", daemon=True)
             self._thread.start()
 
+    # Đọc 1 bộ frame, căn chỉnh Depth theo Color, áp dụng các bộ lọc đang bật và đổi sang mét.
     def _grab_once(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, CameraIntrinsics]:
         """Capture aligned arrays and run only enabled filters."""
         frames = self.pipeline.wait_for_frames(
@@ -168,30 +179,29 @@ class RealSenseDepthCamera:
                       ("sdk_spatial", "sdk_temporal", "sdk_hole_filling"))
         use_cv = (self.depth_config.get("opencv_filter", "none") != "none" or
                   bool(self.depth_config.get("morphological_closing", False)))
-        filtered_frames = None
+        # Chỉ gọi align.process() đúng 1 lần mỗi frame (lọc SDK trước nếu bật, rồi align duy nhất 1 lần).
         if self.enable_filter and use_sdk:
-            filtered_frames = self._filter_frameset(frames)
-        raw_frames = self.align.process(frames)
-        color_frame, raw_depth_frame = raw_frames.get_color_frame(), raw_frames.get_depth_frame()
-        depth_frame = raw_depth_frame
+            aligned_frames = self.align.process(self._filter_frameset(frames))
+        else:
+            aligned_frames = self.align.process(frames)
+        color_frame = aligned_frames.get_color_frame()
+        depth_frame = aligned_frames.get_depth_frame()
         if not color_frame or not depth_frame:
             raise RuntimeError("Missing aligned RealSense frames")
         rs_intr = color_frame.profile.as_video_stream_profile().intrinsics
         self.intrinsics = CameraIntrinsics(rs_intr.fx, rs_intr.fy, rs_intr.ppx, rs_intr.ppy)
-        raw = np.asanyarray(raw_depth_frame.get_data()).astype(np.float32) * self.depth_scale
-        if filtered_frames is not None:
-            depth_frame = self.align.process(filtered_frames).get_depth_frame()
-        if self.enable_filter and (use_sdk or use_cv):
-            depth = np.asanyarray(depth_frame.get_data(), dtype=np.float32) * self.depth_scale
-        else:
-            depth = raw
+        depth_m = np.asanyarray(depth_frame.get_data(), dtype=np.float32) * self.depth_scale
+        raw = depth_m
+        # Áp dụng lọc OpenCV bổ sung (nếu bật) hoặc chỉ cắt ngưỡng hợp lệ [z_min, z_max] (không lọc toàn khung).
         if self.enable_filter and use_cv:
-            depth = preprocess_depth(depth, self.depth_config)
+            depth = preprocess_depth(depth_m, self.depth_config)
         else:
             low = float(self.depth_config.get("z_min", 0.0))
             high = float(self.depth_config.get("z_max", np.inf))
-            depth = np.where(np.isfinite(depth) & (depth > 0) &
-                             (depth >= low) & (depth <= high), depth, 0).astype(np.float32)
+            depth = np.where(np.isfinite(depth_m) & (depth_m > 0) &
+                             (depth_m >= low) & (depth_m <= high), depth_m, 0).astype(np.float32)
+            if self.enable_filter and use_sdk:
+                raw = depth
         color = np.asanyarray(color_frame.get_data()).copy()
         if self._color_is_rgb:
             color = cv2.cvtColor(color, cv2.COLOR_RGB2BGR)
@@ -200,6 +210,7 @@ class RealSenseDepthCamera:
         self.last_depth_processing_ms = (time.perf_counter() - depth_started) * 1000.0
         return color, raw, depth, self.intrinsics
 
+    # Chạy chuỗi bộ lọc độ sâu của RealSense SDK (Disparity -> Spatial -> Temporal -> Hole Filling).
     def _filter_frameset(self, frames):
         """Run SDK depth filters on the frameset; built-in filters pass color through."""
         filtered = self.depth_to_disparity.process(frames)
@@ -218,6 +229,7 @@ class RealSenseDepthCamera:
             filtered = self.hole_filling.process(filtered)
         return filtered.as_frameset()
 
+    # Vòng lặp chạy nền liên tục lấy frame mới nhất và lưu lỗi nếu camera gặp sự cố.
     def _capture_loop(self) -> None:
         while not self._stopped:
             try:
@@ -232,6 +244,7 @@ class RealSenseDepthCamera:
                 self._latest = result
                 self._event.set()
 
+    # Trả về bộ ảnh (color, raw_depth, filtered_depth, intrinsics) mới nhất cho luồng chính.
     def get_frames(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, CameraIntrinsics]:
         """Return the newest aligned frame without building a processing queue."""
         if self._stopped:
@@ -249,6 +262,7 @@ class RealSenseDepthCamera:
                 raise self._thread_error
             return self._latest
 
+    # Dừng luồng nền và đóng kết nối pipeline RealSense an toàn đúng một lần.
     def stop(self) -> None:
         """Release the device exactly once."""
         if not self._stopped:

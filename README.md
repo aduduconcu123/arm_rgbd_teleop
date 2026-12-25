@@ -5,6 +5,7 @@ Hệ thống điều khiển tay máy 6-DOF + kẹp (`J1..J7`) bằng bàn tay q
 ## Chạy chương trình
 
 ### 1. Điều khiển robot thật B601-RS + mô phỏng MuJoCo
+
 Bật giao diện CAN 1 Mbps và chạy từ thư mục gốc của workspace:
 
 ```bash
@@ -26,17 +27,17 @@ __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia .venv/bin/python sc
 
 ### Phím điều khiển nhanh
 
-| Phím | Chức năng |
-| --- | --- |
-| `h` | Lấy gốc Home bàn tay (`R_rel = R_home.T @ R_hand`, zero-jump) và cấp lực giữ tư thế hiện tại. |
-| `Space` | Tạm dừng / chạy tiếp (Clutch) với gốc bàn tay mới. |
-| `+` / `-` | Tăng / giảm tốc độ góc tối đa (`±5°/s`, mặc định khởi động êm `10°/s`). |
-| `t` | Đưa êm về Home `[0..0]` rồi nhả torque (hoặc cấp lực lại tại chỗ). |
-| `r` | Đặt lại trạng thái và đưa tay máy về Home `[0..0]`. |
-| `v` | Bật / tắt overlay debug (ROI, khung xương 21 điểm, lõi lòng bàn tay). |
-| `f` | Bật / tắt bộ lọc depth. |
-| `l` | Bật / tắt ghi CSV telemetry vào `logs/`. |
-| `q` hoặc `Esc` | Tự hạ êm về Home `[0..0]`, nhả torque an toàn và thoát. |
+| Phím               | Chức năng                                                                                                |
+| ------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `h`               | Lấy gốc Home bàn tay (`R_rel = R_home.T @ R_hand`, zero-jump) và cấp lực giữ tư thế hiện tại. |
+| `Space`           | Tạm dừng / chạy tiếp (Clutch) với gốc bàn tay mới.                                                 |
+| `+` / `-`       | Tăng / giảm tốc độ góc tối đa (`±5°/s`, mặc định khởi động êm `10°/s`).              |
+| `t`               | Đưa êm về Home `[0..0]` rồi nhả torque (hoặc cấp lực lại tại chỗ).                           |
+| `r`               | Đặt lại trạng thái và đưa tay máy về Home `[0..0]`.                                            |
+| `v`               | Bật / tắt overlay debug (ROI, khung xương 21 điểm, lõi lòng bàn tay).                             |
+| `f`               | Bật / tắt bộ lọc depth.                                                                                |
+| `l`               | Bật / tắt ghi CSV telemetry vào `logs/`.                                                              |
+| `q` hoặc `Esc` | Tự hạ êm về Home `[0..0]`, nhả torque an toàn và thoát.                                          |
 
 ## Công cụ kiểm tra phần cứng B601-RS
 

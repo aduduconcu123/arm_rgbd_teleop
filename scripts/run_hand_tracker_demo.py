@@ -103,7 +103,46 @@ def draw_rgb(color: np.ndarray, obs: HandObservation, intr: CameraIntrinsics,
                     cv2.circle(panel, obs.center_uv, 10 + 4 * axis, color_bgr, 2)
                     label(panel, name, obs.center_uv[0] + 15, obs.center_uv[1] + 15 + 18 * axis,
                           color_bgr, 0.65)
-    if obs.sphere_ratio is not None and obs.sphere_center_uv is not None and obs.sphere_radius_px is not None:
+    if (obs.claw_thumb_tip_uv is not None and obs.claw_four_tips_uv is not None
+            and obs.tracking_mode != "DEPTH_RESCUE" and obs.sphere_ratio is None):
+        open_ratio = (
+            float(np.clip(obs.gripper, 0.0, 1.0))
+            if obs.gripper is not None
+            else (1.0 - float(np.clip(obs.gripper_close, 0.0, 1.0)) if obs.gripper_close is not None else 1.0)
+        )
+        pt_t = (int(round(obs.claw_thumb_tip_uv[0])), int(round(obs.claw_thumb_tip_uv[1])))
+        pt_4f = (int(round(obs.claw_four_tips_uv[0])), int(round(obs.claw_four_tips_uv[1])))
+        mid_uv = ((pt_t[0] + pt_4f[0]) // 2, (pt_t[1] + pt_4f[1]) // 2)
+        if obs.thumb_occluded:
+            occ_bgr = (0, 255, 255)
+            # Draw dashed yellow connector when thumb is occluded and 4-finger backup drives grip.
+            dist_px = max(1, int(round(np.hypot(pt_4f[0] - pt_t[0], pt_4f[1] - pt_t[1]))))
+            n_seg = max(4, dist_px // 10)
+            for s in range(0, n_seg, 2):
+                a = s / n_seg
+                b = min(1.0, (s + 1) / n_seg)
+                p1 = (int(round(pt_t[0] + a * (pt_4f[0] - pt_t[0]))),
+                      int(round(pt_t[1] + a * (pt_4f[1] - pt_t[1]))))
+                p2 = (int(round(pt_t[0] + b * (pt_4f[0] - pt_t[0]))),
+                      int(round(pt_t[1] + b * (pt_4f[1] - pt_t[1]))))
+                cv2.line(panel, p1, p2, occ_bgr, 2, cv2.LINE_AA)
+            cv2.circle(panel, pt_t, 5, occ_bgr, 1, cv2.LINE_AA)
+            cv2.circle(panel, pt_4f, 6, occ_bgr, -1, cv2.LINE_AA)
+            label(panel, f"THUMB_OCC Open:{open_ratio:.2f}",
+                  max(8, mid_uv[0] - 58), max(22, mid_uv[1] - 10), occ_bgr, 0.48)
+        else:
+            claw_bgr = (
+                0,
+                int(round(50 + 185 * open_ratio)),
+                int(round(255 * (1.0 - open_ratio) + 40 * open_ratio)),
+            )
+            cv2.line(panel, pt_t, pt_4f, claw_bgr, 3, cv2.LINE_AA)
+            cv2.circle(panel, pt_t, 5, (0, 255, 0), -1, cv2.LINE_AA)
+            cv2.circle(panel, pt_4f, 5, (0, 0, 255), -1, cv2.LINE_AA)
+            claw_val = f"{obs.claw_ratio:.2f}" if obs.claw_ratio is not None else "--"
+            label(panel, f"Claw:{claw_val} Open:{open_ratio:.2f}",
+                  max(8, mid_uv[0] - 52), max(22, mid_uv[1] - 10), claw_bgr, 0.48)
+    elif obs.sphere_ratio is not None and obs.sphere_center_uv is not None and obs.sphere_radius_px is not None:
         open_ratio = (
             float(np.clip(obs.gripper, 0.0, 1.0))
             if obs.gripper is not None
@@ -119,8 +158,14 @@ def draw_rgb(color: np.ndarray, obs: HandObservation, intr: CameraIntrinsics,
         sr = max(8, int(round(obs.sphere_radius_px)))
         cv2.circle(panel, sc, sr, sphere_bgr, 2, cv2.LINE_AA)
         cv2.circle(panel, sc, 4, sphere_bgr, -1, cv2.LINE_AA)
-        label(panel, f"S:{obs.sphere_ratio:.2f} Open:{open_ratio:.2f}",
-              max(8, sc[0] - 48), max(22, sc[1] - sr - 8), sphere_bgr, 0.48)
+        if obs.tracking_mode == "DEPTH_RESCUE":
+            rescue_bgr = (255, 240, 100)
+            cv2.circle(panel, sc, sr + 3, rescue_bgr, 1, cv2.LINE_AA)
+            label(panel, f"RESCUE R:{obs.sphere_ratio * 100:.1f}cm Open:{open_ratio:.2f}",
+                  max(8, sc[0] - 68), max(22, sc[1] - sr - 8), rescue_bgr, 0.48)
+        else:
+            label(panel, f"S:{obs.sphere_ratio:.2f} Open:{open_ratio:.2f}",
+                  max(8, sc[0] - 48), max(22, sc[1] - sr - 8), sphere_bgr, 0.48)
     elif obs.jaw_thumb_uv is not None and obs.jaw_fingers_uv is not None:
         pt_t = (int(round(obs.jaw_thumb_uv[0])), int(round(obs.jaw_thumb_uv[1])))
         pt_4f = (int(round(obs.jaw_fingers_uv[0])), int(round(obs.jaw_fingers_uv[1])))
@@ -284,6 +329,13 @@ def main() -> None:
         config_path = WORKSPACE / "config" / "hand_teleop.yaml"
     with config_path.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
+    is_pure_sim = bool(args.sim_mujoco and not use_b601_rs and not use_leader)
+    if is_pure_sim and isinstance(config.get("sim_overrides"), dict):
+        sim_ovr = config["sim_overrides"]
+        config.setdefault("segmentation", {}).update(sim_ovr.get("segmentation", {}))
+        config.setdefault("filters", {}).update(sim_ovr.get("filters", {}))
+        config.setdefault("mujoco", {}).update(sim_ovr.get("mujoco", {}))
+        print("[SIM MODE] Fast real-time tracking enabled (speed limit unlocked; B601-RS hardware limits untouched)")
     camera = tracker = log_file = None
     sink = None
     hw_tag = "B601-RS" if use_b601_rs else "STS3215"
@@ -395,13 +447,17 @@ def main() -> None:
                 rgb = draw_rgb(color, obs, intr,
                                config["orientation"].get("axis_display_length_px", 55),
                                tracker.debug_overlay)
-                hand_status = "LOST" if mapper.hand_lost else "OK"
+                is_rescue = obs.tracking_mode == "DEPTH_RESCUE"
+                hand_status = "LOST" if mapper.hand_lost else ("RESCUE" if is_rescue else "OK")
                 open_ratio = (
                     float(obs.gripper) if obs.gripper is not None
                     else (1.0 - float(obs.gripper_close) if obs.gripper_close is not None else None)
                 )
                 grip_open_txt = f"{open_ratio:.2f}" if open_ratio is not None else "--"
-                sphere_txt = f"{obs.sphere_ratio:.2f}" if obs.sphere_ratio is not None else "--"
+                claw_txt = f"{obs.claw_ratio:.2f}" if obs.claw_ratio is not None else "--"
+                filt_tag = ("LOCK" if obs.gripper_filter_state == "LOCKED"
+                            else ("MOVE" if obs.gripper_filter_state == "MOVING" else "--"))
+                thumb_tag = "OCC" if obs.thumb_occluded else "OK"
                 target = mapper.last_target
                 if mapper.state.value in ("IDLE", "HOMING"):
                     pitch = "--"
@@ -415,8 +471,14 @@ def main() -> None:
                         roll = f"{np.degrees(target.wrist_roll_delta):+.1f}"
                     else:
                         roll = "--"
-                status = (f"{mapper.state.value} ({hand_status}) | Open:{grip_open_txt} S:{sphere_txt} | "
-                          f"Pitch:{pitch}d Roll:{roll}d | FPS:{fps:.1f}")
+                roll_tag = mapper.roll_lock_state
+                raw_r_val = mapper.roll_raw_deg
+                raw_r_txt = f" rawR={raw_r_val:+.0f}d" if raw_r_val is not None else ""
+                z_hold_tag = " [Z:HOLD-P]" if getattr(obs, "pitch_z_hold_active", False) else ""
+                edge_hold_tag = " [EDGE-HOLD]" if getattr(obs, "orientation_frozen", False) else ""
+                status = (f"{mapper.state.value} ({hand_status}) | Open:{grip_open_txt} [{filt_tag}] | "
+                          f"Claw:{claw_txt} | Thumb:{thumb_tag} | P:{pitch}d R:{roll}d "
+                          f"[{roll_tag}{raw_r_txt}]{z_hold_tag}{edge_hold_tag} | FPS:{fps:.1f}")
                 if sink is not None:
                     joints, _ = sink.telemetry_snapshot()
                     if use_b601_rs:
@@ -430,7 +492,8 @@ def main() -> None:
                         status += f" | {sink.leader_status_summary()}"
                 if mapper.state.value == "HOMING":
                     status += f" | Home {len(mapper.samples)}/{mapper.mapper['homing_frames']}"
-                label(rgb, status, 10, 50, (0, 0, 255) if mapper.hand_lost else (0, 255, 255), 0.45)
+                status_color = (0, 0, 255) if mapper.hand_lost else ((255, 240, 100) if is_rescue else (0, 255, 255))
+                label(rgb, status, 10, 50, status_color, 0.45)
                 ik_diag = sink.ik_diagnostics() if (sink is not None and hasattr(sink, "ik_diagnostics")) else {}
                 raw_z_txt = f"{obs.raw_position_m[2]:.3f}" if obs.raw_position_m is not None else "--"
                 flt_z_txt = f"{obs.position_m[2]:.3f}" if obs.position_m is not None else "--"
@@ -440,6 +503,8 @@ def main() -> None:
                 ws_flag = bool(getattr(mapper, "last_workspace_clamped", False))
                 flags_str = " ".join(
                     tag for tag, on in (
+                        ("EDGE-HOLD", bool(getattr(obs, "orientation_frozen", False) or getattr(obs, "orientation_edge_clipped", False))),
+                        ("Z:HOLD-P", bool(getattr(obs, "pitch_z_hold_active", False))),
                         ("WS_CLAMP", ws_flag),
                         ("SING_DAMP", sing_flag),
                         ("IK_GUARD", bool(ik_diag.get("ik_jump_rejected", False) or ik_diag.get("branch_rejected", False))),
@@ -470,59 +535,40 @@ def main() -> None:
                         f"TCPerr={tcp_err_mm:.2f}mm MaxDQ={max_dq_s:.1f}deg/s "
                         f"ws_clamp={int(ws_flag)} sing_damp={int(sing_flag)}"
                     )
-                hotkeys = "h:Home  Space:Clutch  r:Reset  v:Debug  q:Quit"
-                if hasattr(sink, "toggle_torque"):
-                    hotkeys = "h:Home  Space:Clutch  -/+:Speed  t:TorqueOff/On  r:Reset  v:Debug  q:Quit"
+                hotkeys = "h:Home  t:SafeHome  q:Quit"
+                if hasattr(sink, "adjust_speed_deg_s"):
+                    hotkeys = "h:Home  -/+:Speed  t:SafeHome+TorqueOff  q:Quit+TorqueOff"
                 label(rgb, hotkeys, 10,
                       rgb.shape[0] - 12, (220, 220, 220), 0.44)
                 cv2.imshow(title, rgb)
                 last_draw = frame_time
             key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), 27) or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
+            if key == ord("q") or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
                 break
             if key == ord("h"):
+                tracker.reset_pitch_z_offset()
                 mapper.start_homing()
-            elif key == ord(" "):
-                mapper.toggle_clutch(obs)
-            elif key == ord("r"):
-                mapper.reset()
-                tracker.reset()
-                if hasattr(sink, "reset_to_home"):
-                    sink.reset_to_home()
-            elif key == ord("t") and hasattr(sink, "toggle_torque"):
-                armed = sink.toggle_torque()
-                if not armed:
+            elif key == ord("t"):
+                if use_b601_rs and hasattr(sink, "release_torque"):
+                    sink.release_torque(park_home_first=True)
                     mapper.reset()
-                print(f"[{hw_tag}] Torque {'ARMED (holding current pose)' if armed else 'RELEASED (FREE)'}")
+                    print(f"[{hw_tag}] Safe Home [0..0] complete & torque RELEASED (FREE). Tracking stopped.")
+                elif hasattr(sink, "release_torque"):
+                    sink.release_torque()
+                    mapper.reset()
+                    print(f"[{hw_tag}] Torque RELEASED (FREE). Tracking stopped.")
+                else:
+                    mapper.reset()
+                    tracker.reset()
+                    if hasattr(sink, "reset_to_home"):
+                        sink.reset_to_home()
+                    print("[SIM] Reset to Safe Home [0..0].")
             elif key in (ord("-"), ord("_"), ord("[")) and hasattr(sink, "adjust_speed_deg_s"):
                 new_spd = sink.adjust_speed_deg_s(-5.0)
                 print(f"[{hw_tag}] Max speed -> {new_spd:.0f} deg/s")
             elif key in (ord("+"), ord("="), ord("]")) and hasattr(sink, "adjust_speed_deg_s"):
                 new_spd = sink.adjust_speed_deg_s(5.0)
                 print(f"[{hw_tag}] Max speed -> {new_spd:.0f} deg/s")
-            elif key == ord("f"):
-                camera.enable_filter = not camera.enable_filter
-            elif key == ord("m"):
-                mode = "pca_3d" if tracker.orientation_mode == "hybrid_palm_plane" else "hybrid_palm_plane"
-                tracker.set_orientation_mode(mode)
-            elif key == ord("v"):
-                tracker.debug_overlay = not tracker.debug_overlay
-            elif key == ord("l"):
-                if log_file is not None:
-                    log_file.close()
-                    log_file = writer = None
-                else:
-                    log_dir = WORKSPACE / "logs"
-                    log_dir.mkdir(exist_ok=True)
-                    log_file = (log_dir / f"hand_teleop_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv").open("w", newline="", encoding="utf-8")
-                    writer = csv.DictWriter(log_file, fieldnames=active_fields)
-                    writer.writeheader()
-                    if sink is not None:
-                        Path(log_file.name).with_suffix(".joints.txt").write_text(
-                            "arm_joint_names=" + repr(sink.arm_joint_names) + "\n" +
-                            "gripper_joint_names=" + repr(sink.gripper_joint_names) + "\n" +
-                            "gripper_actuator_names=" + repr(sink.gripper_actuator_names) + "\n",
-                            encoding="utf-8")
     finally:
         if log_file is not None:
             log_file.close()

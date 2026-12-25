@@ -137,7 +137,7 @@ mapper:
   homing_max_spread_m: 0.025
   homing_max_angle_deg: 18.0
   # Responsive Cartesian gain for D435i close-range tracking (20-40 cm).
-  position_scale: 1.55
+  position_scale: 1.30
   rot_scale: 1.0
   max_wrist_angle_deg: 160.0
   camera_preset: front_facing

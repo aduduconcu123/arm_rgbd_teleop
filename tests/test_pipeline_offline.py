@@ -1598,6 +1598,7 @@ def test_median5_blocks_depth_spikes_and_resets_on_search(monkeypatch):
     cfg["segmentation"]["landmark_2d_ema_alpha"] = 1.0
     cfg["segmentation"]["position_median_window"] = 5
     cfg["segmentation"]["max_depth_jump_m"] = 0.20  # Let spikes pass gate so Median-5 itself is tested
+    cfg["segmentation"]["depth_glitch_m"] = 0.20
     cfg["orientation"]["mode"] = "hybrid_palm_plane"
     monkeypatch.setattr(HandRGBDTracker, "_init_hands", lambda self: None)
     tracker = HandRGBDTracker(cfg)
@@ -1959,9 +1960,11 @@ def test_bounding_sphere_ratio_monotonic_and_scale_invariant():
         transformed = rot.apply(base_lm * scale) + np.array([0.12, -0.08, 0.45], dtype=np.float32)
         assert np.isclose(compute_bounding_sphere_ratio(transformed)[0], base_ratio, atol=1e-5)
 
-    # Full tracker mapping: open -> gripper=1.0 (close=0.0), fist -> gripper=0.0 (close=1.0), plus sphere HUD
+    # Full tracker mapping (bounding_sphere fallback mode): open -> 1.0, fist -> 0.0, plus sphere HUD
     cfg = config()
-    assert cfg["gripper"]["mode"] == "bounding_sphere"
+    cfg["gripper"]["mode"] = "bounding_sphere"
+    cfg["gripper"]["curl_closed_cos"] = -0.15
+    cfg["gripper"]["curl_open_cos"] = 0.80
     tracker = HandRGBDTracker(cfg)
     lm_open = _synthetic_3d_hand_landmarks(openness=1.0)
     lm_fist = _synthetic_3d_hand_landmarks(openness=0.0)
@@ -1969,7 +1972,7 @@ def test_bounding_sphere_ratio_monotonic_and_scale_invariant():
         tracker._accept_hand_frame(hand_frame(lm_open, "Left"), None, lm_open, "Left")
     assert np.isclose(tracker._last_gripper, 1.0, atol=1e-3)
     assert np.isclose(tracker._last_gripper_close, 0.0, atol=1e-3)
-    for _ in range(30):
+    for _ in range(45):
         tracker._accept_hand_frame(hand_frame(lm_fist, "Left"), None, lm_fist, "Left")
     assert np.isclose(tracker._last_gripper, 0.0, atol=1e-3)
     assert np.isclose(tracker._last_gripper_close, 1.0, atol=1e-3)
@@ -2009,6 +2012,7 @@ def test_wrist_pitch_3d_matches_horizontal_up_and_down_poses():
     # Mapper enforces +/-80 deg pitch limit and supports wrist_pitch_sign flip
     cfg = config()
     cfg["mapper"]["wrist_orientation_mode"] = "world_3d"
+    cfg["mapper"]["wrist_pitch_sign"] = 1.0
     mapper = _tracking_mapper(cfg)
     obs = make_observation()
     obs.wrist_pitch_3d_rad = 0.0
@@ -2087,11 +2091,11 @@ def test_relative_frame_home_tilted_zero_jump_pitch_down_fk_and_symmetric_roll()
     assert cfg["segmentation"]["palm_min_valid_pixels"] == 18
     assert np.isclose(cfg["gripper"]["ema_alpha"], 0.15)
 
-    # Simulate a left hand reaching diagonally from the left of the camera frame (arbitrary yaw/pitch/roll).
+    # Simulate a physical Left hand on non-mirrored camera (flip_horizontal=False -> MediaPipe reports "Right").
     base_lm = _synthetic_3d_hand_landmarks(openness=0.8, handedness="Left")
     diagonal_rot = Rotation.from_euler("yxz", [42.0, -18.0, 25.0], degrees=True)
     home_lm = diagonal_rot.apply(base_lm)
-    home_quat, _, _ = hand_frame(home_lm, "Left")
+    home_quat, _, _ = hand_frame(home_lm, "Right")
     r_home = Rotation.from_quat(home_quat)
 
     # 1. Press 'h' (HOMING) at this diagonal pose -> immediately next frame MUST be 0.0 pitch, 0.0 roll!
@@ -2109,9 +2113,9 @@ def test_relative_frame_home_tilted_zero_jump_pitch_down_fk_and_symmetric_roll()
     assert np.isclose(first_target.wrist_pitch_delta, 0.0, atol=1e-9)
     assert np.isclose(first_target.wrist_roll_delta, 0.0, atol=1e-9)
 
-    # 2. Pitch wrist DOWN by -70 deg relative to the tilted Home pose (local R_y(+70 deg) = fingers toward -z_back):
+    # 2. Pitch wrist DOWN by -70 deg physically relative to tilted Home (R_y(-70 deg) in Right-labeled frame):
     #    Verify |wrist_roll_delta| < 3 deg AND MuJoCo FK actually pitches gripper downward toward the table!
-    pitched_down_quat = (r_home * Rotation.from_euler("y", 70.0, degrees=True)).as_quat()
+    pitched_down_quat = (r_home * Rotation.from_euler("y", -70.0, degrees=True)).as_quat()
     obs_down = make_observation()
     obs_down.quaternion_xyzw = pitched_down_quat
     for i in range(45):
@@ -2193,9 +2197,10 @@ def test_separate_pitch_roll_scale_deadzone_smooth_ramp_and_j4_87_limit():
         return m
 
     # 1. Pitching hand down -55 deg -> (55 - 3.5) * 1.55 = 79.825 deg (~80 deg) on J4!
+    assert np.isclose(cfg["mapper"]["wrist_pitch_sign"], -1.0)
     m_pitch = homed_mapper()
     obs_p = make_observation()
-    obs_p.quaternion_xyzw = (r_home * Rotation.from_euler("y", 55.0, degrees=True)).as_quat()
+    obs_p.quaternion_xyzw = (r_home * Rotation.from_euler("y", -55.0, degrees=True)).as_quat()
     for i in range(60):
         t_p = m_pitch.update(obs_p, 1.0 + i / 30.0)
     pitch_deg = math.degrees(t_p.wrist_pitch_delta)
@@ -2318,3 +2323,457 @@ def test_reach_sweep_with_deep_pitch_stays_bounded_and_smoothly_damped():
         assert saw_damping_or_well_conditioned is True
     finally:
         mj.close()
+
+
+def test_depth_glitch_hold_is_not_overwritten_by_raw_depth(monkeypatch):
+    """Three consecutive +0.25 m depth spikes must stay clamped by GLITCH (not overwritten by _raw_depth_last)."""
+    with (ROOT / "config" / "hand_teleop.yaml").open(encoding="utf-8") as stream:
+        cfg = yaml.safe_load(stream)
+
+    assert np.isclose(cfg["segmentation"]["max_depth_jump_m"], 0.06)
+    cfg["segmentation"]["landmark_2d_ema_alpha"] = 1.0
+    monkeypatch.setattr(HandRGBDTracker, "_init_hands", lambda self: None)
+    tracker = HandRGBDTracker(cfg)
+
+    color = np.zeros((240, 320, 3), np.uint8)
+    intr = CameraIntrinsics(300., 300., 160., 120.)
+    uv = _synthetic_jaw_landmarks_uv((160., 120.), 50., 0.)
+    world_lm = np.zeros((21, 3), dtype=np.float32)
+    world_lm[[5, 9, 13, 17], 1] = -0.08
+    world_lm[[5, 9, 13, 17], 0] = [-0.03, -0.01, 0.01, 0.03]
+    world_lm[4] = [-0.04, -0.09, 0.0]
+    world_lm[[8, 12], 1] = -0.14
+
+    def run_frame(z_val: float):
+        def fake_process(_rgb):
+            box = tracker._current_roi_box or (0, 0, 320, 240)
+            bw, bh = float(box[2] - box[0]), float(box[3] - box[1])
+            norm_lm = [SimpleNamespace(x=float((u - box[0]) / bw), y=float((v - box[1]) / bh), z=0.0) for u, v in uv]
+            w_lm = [SimpleNamespace(x=float(p[0]), y=float(p[1]), z=float(p[2])) for p in world_lm]
+            return SimpleNamespace(
+                multi_hand_landmarks=[SimpleNamespace(landmark=norm_lm)],
+                multi_hand_world_landmarks=[SimpleNamespace(landmark=w_lm)],
+                multi_handedness=[SimpleNamespace(classification=[SimpleNamespace(label="Left", score=0.99)])],
+            )
+        tracker._hands = SimpleNamespace(process=fake_process)
+        return tracker.process(color, np.full((240, 320), z_val, np.float32), intr)
+
+    for _ in range(5):
+        steady = run_frame(0.50)
+    assert np.isclose(steady.position_m[2], 0.50, atol=1e-4)
+
+    # Inject 3 consecutive +0.25 m spikes (enough to overwhelm Median-5 alone if GLITCH were bypassed).
+    for _ in range(3):
+        spiked = run_frame(0.75)
+        assert spiked.depth_status == "GLITCH"
+        assert np.isclose(spiked.raw_depth_m, 0.75, atol=1e-3)
+        assert np.isclose(spiked.raw_position_m[2], 0.50, atol=1e-3)
+        assert np.isclose(spiked.position_m[2], 0.50, atol=1e-3)
+
+
+def test_hand_loss_preserves_wrist_deltas_and_auto_pauses_after_timeout():
+    """Short loss (0.25 s) preserves wrist pitch without zero-snap; prolonged loss (>0.6 s) auto-pauses."""
+    with (ROOT / "config" / "hand_teleop.yaml").open(encoding="utf-8") as stream:
+        cfg = yaml.safe_load(stream)
+
+    assert np.isclose(cfg["mapper"]["auto_pause_on_loss_s"], 0.6)
+    mapper = TeleopMapper(cfg)
+    mapper.start_homing()
+    r_home = Rotation.from_euler("yxz", [20.0, -5.0, 8.0], degrees=True)
+    home_obs = make_observation()
+    home_obs.quaternion_xyzw = r_home.as_quat()
+    for i in range(int(cfg["mapper"]["homing_frames"])):
+        mapper.update(home_obs, i / 30.0)
+    assert mapper.state == TeleopState.TRACKING
+
+    # Pitch wrist down so J4 settles around -60 deg.
+    obs_pitched = make_observation()
+    obs_pitched.quaternion_xyzw = (r_home * Rotation.from_euler("y", -42.0, degrees=True)).as_quat()
+    t_now = 1.0
+    for _ in range(45):
+        t_now += 1.0 / 30.0
+        last = mapper.update(obs_pitched, t_now)
+    pitch_before_loss = float(last.wrist_pitch_delta)
+    assert math.degrees(pitch_before_loss) < -50.0
+
+    # Lose hand for 0.25 s (< 0.6 s): state stays TRACKING and _wrist_deltas[0] must NOT reset to 0.
+    lost_obs = HandObservation(np.zeros((1, 1), np.uint8))
+    loss_start = t_now + 0.03
+    for dt in (0.0, 0.10, 0.25):
+        held = mapper.update(lost_obs, loss_start + dt)
+        assert held is not None and held.hand_lost is True
+        assert mapper.state == TeleopState.TRACKING
+        assert np.isclose(float(mapper._wrist_deltas[0]), pitch_before_loss, atol=1e-5)
+
+    # Hand returns at the same pitched pose: no snap toward 0 deg.
+    resumed = mapper.update(obs_pitched, loss_start + 0.28)
+    assert abs(float(resumed.wrist_pitch_delta) - pitch_before_loss) < math.radians(2.0)
+
+    # Lose hand continuously beyond 0.6 s -> auto-transition to TeleopState.PAUSED.
+    long_loss_start = loss_start + 0.35
+    for dt in (0.0, 0.30, 0.55):
+        mapper.update(lost_obs, long_loss_start + dt)
+        assert mapper.state == TeleopState.TRACKING
+    paused_target = mapper.update(lost_obs, long_loss_start + 0.65)
+    assert mapper.state == TeleopState.PAUSED
+    assert paused_target is not None and paused_target.hand_lost is True
+
+    # Reappearing hand at a far-away position while PAUSED must NOT move the held robot target.
+    displaced_obs = make_observation(0.25)
+    displaced_obs.quaternion_xyzw = r_home.as_quat()
+    still_held = mapper.update(displaced_obs, long_loss_start + 0.80)
+    assert mapper.state == TeleopState.PAUSED
+    assert np.allclose(still_held.position_m, resumed.position_m)
+
+
+def test_quaternion_stabilizer_blocks_150_deg_flip_with_yaml_config():
+    """Real YAML filter config must actively reject a 1-frame (and sustained) 150 deg orientation flip."""
+    with (ROOT / "config" / "hand_teleop.yaml").open(encoding="utf-8") as stream:
+        cfg = yaml.safe_load(stream)
+
+    fcfg = cfg["filters"]
+    assert np.isclose(fcfg["rotation_outlier_deg"], 65.0)
+    assert int(fcfg["rotation_outlier_reacquire_frames"]) == 3
+    assert np.isclose(fcfg["rotation_outlier_consistency_deg"], 18.0)
+    assert np.isclose(fcfg["rotation_reacquire_max_deg"], 135.0)
+
+    stab = QuaternionStabilizer(fcfg)
+    base_q = np.array([0.0, 0.0, 0.0, 1.0], dtype=float)
+    q0 = stab.update(base_q)
+    assert stab.last_rejected is False
+    assert quaternion_angle(q0, base_q) < 1e-6
+
+    flip_150 = Rotation.from_euler("z", 150.0, degrees=True).as_quat()
+    q_after = stab.update(flip_150)
+    assert stab.last_rejected is True
+    assert quaternion_angle(q_after, base_q) < 1e-6
+
+    # Even if a 150 deg flip persists past 3 frames, it exceeds rotation_reacquire_max_deg (135 deg) and stays rejected.
+    for _ in range(3):
+        q_still = stab.update(flip_150)
+        assert stab.last_rejected is True
+        assert quaternion_angle(q_still, base_q) < 1e-6
+
+
+def test_bounding_sphere_ignores_single_frame_zero_endpoint_glitch(monkeypatch):
+    """One occluded fist glitch frame amid an open-hand stream must stay LOCKED at 1.0 (no hard endpoint snap)."""
+    with (ROOT / "config" / "hand_teleop.yaml").open(encoding="utf-8") as stream:
+        cfg = yaml.safe_load(stream)
+
+    cfg["gripper"]["mode"] = "bounding_sphere"
+    cfg["gripper"]["curl_closed_cos"] = -0.15
+    cfg["gripper"]["curl_open_cos"] = 0.80
+    monkeypatch.setattr(HandRGBDTracker, "_init_hands", lambda self: None)
+    tracker = HandRGBDTracker(cfg)
+
+    def make_hand_lm(extended: bool) -> np.ndarray:
+        lm = np.zeros((21, 3), dtype=np.float32)
+        lm[0] = [0.0, 0.0, 0.0]
+        mcps = [(5, -0.03), (9, -0.01), (13, 0.01), (17, 0.03)]
+        for mcp, x in mcps:
+            lm[mcp] = [x, -0.08, 0.0]
+            if extended:
+                lm[mcp + 1] = [x, -0.12, 0.0]
+                lm[mcp + 2] = [x, -0.15, 0.0]
+                lm[mcp + 3] = [x, -0.18, 0.0]
+            else:
+                lm[mcp + 1] = [x, -0.10, -0.01]
+                lm[mcp + 2] = [x, -0.07, -0.02]
+                lm[mcp + 3] = [x, -0.05, -0.01]
+        lm[4] = [-0.09, -0.10, 0.0] if extended else [-0.01, -0.06, -0.02]
+        return lm
+
+    lm_open = make_hand_lm(extended=True)
+    lm_fist = make_hand_lm(extended=False)
+    frame_open = hand_frame(lm_open, "Left")
+    frame_fist = hand_frame(lm_fist, "Left")
+    assert frame_open is not None and frame_fist is not None
+
+    # Establish steady open hand at 1.0 in LOCKED state.
+    for _ in range(7):
+        tracker._accept_hand_frame(frame_open, None, lm_open, "Left")
+    assert np.isclose(tracker._last_gripper, 1.0, atol=1e-6)
+    assert tracker._gripper_filter_state == "LOCKED"
+
+    # Inject 1 frame of full-fist noise (endpoint_open == 0.0): must stay LOCKED at 1.0!
+    tracker._accept_hand_frame(frame_fist, None, lm_fist, "Left")
+    assert np.isclose(tracker._last_gripper, 1.0, atol=1e-6)
+    assert tracker._gripper_filter_state == "LOCKED"
+
+    # Sustained real fist closing must smoothly ramp down and cleanly snap to 0.0.
+    for _ in range(45):
+        tracker._accept_hand_frame(frame_fist, None, lm_fist, "Left")
+    assert np.isclose(tracker._last_gripper, 0.0, atol=1e-6)
+    assert np.isclose(tracker._last_gripper_close, 1.0, atol=1e-6)
+
+
+def test_wrist_pitch_sign_matches_real_hand_down_and_up_on_mujoco_fk():
+    """With handedness-invariant hand_frame and wrist_pitch_sign=-1.0, pitching down -50 deg points MuJoCo tip down (-Z_world)."""
+    from arm_rgbd_teleop.mujoco_b601_sink import MujocoB601Sink
+
+    with (ROOT / "config" / "hand_teleop.yaml").open(encoding="utf-8") as stream:
+        cfg = yaml.safe_load(stream)
+
+    assert cfg["camera"]["flip_horizontal"] is False
+    assert np.isclose(cfg["mapper"]["wrist_pitch_sign"], -1.0)
+
+    # Physical Left hand: verify y_thumb ALWAYS aligns with LM[5] - LM[17] (dot > 0.9) regardless of handedness/previous_palm!
+    lm_home = _synthetic_3d_hand_landmarks(openness=0.8, handedness="Left")
+    lm_down = Rotation.from_euler("x", 50.0, degrees=True).apply(lm_home)   # Fingers down (+Y camera)
+    lm_up = Rotation.from_euler("x", -50.0, degrees=True).apply(lm_home)    # Fingers up (-Y camera)
+    for lm_check in (lm_home, lm_down, lm_up):
+        thumb_dir = lm_check[5] - lm_check[17]
+        thumb_dir = thumb_dir / np.linalg.norm(thumb_dir)
+        for mp_label in ("Left", "Right", None):
+            q_chk = hand_frame(lm_check, mp_label, previous_palm=np.array([0.0, -1.0, 0.0]))[0]
+            y_thumb = Rotation.from_quat(q_chk).as_matrix()[:, 1]
+            assert float(np.dot(y_thumb, thumb_dir)) > 0.9
+
+    # Even if MediaPipe flips label Left <-> Right mid-motion, quaternion stays identical!
+    q_home = hand_frame(lm_home, "Left")[0]
+    q_down = hand_frame(lm_down, "Right")[0]
+    q_up = hand_frame(lm_up, "Left")[0]
+
+    mj = MujocoB601Sink(cfg["mujoco"]["model_path"], headless=True, max_dq_rad=0.25)
+    mj.ik_config = dict(cfg["mujoco"])
+    try:
+        # 1. Physical pitch DOWN -50 deg -> wrist_pitch_delta < 0 -> MuJoCo gripper tip lowers along -Z_world!
+        m_down = TeleopMapper(cfg)
+        m_down.start_homing()
+        obs_h = make_observation()
+        obs_h.quaternion_xyzw = q_home
+        for i in range(int(cfg["mapper"]["homing_frames"])):
+            m_down.update(obs_h, i / 30.0)
+        obs_d = make_observation()
+        obs_d.quaternion_xyzw = q_down
+        for i in range(45):
+            t_down = m_down.update(obs_d, 1.0 + i / 30.0)
+        assert math.degrees(t_down.wrist_pitch_delta) < -55.0
+
+        mj.sync_joint_positions(np.array([0.0, 0.70, 0.90, 0.0, 0.0, 0.0]))
+        pos0, quat0 = mj.robot_home_pose()
+        home_tool_z = float(mj.data.site_xmat[mj.site_id].reshape(3, 3)[2, 0])
+        j4_id = mj.arm_joint_ids[3]
+        home_tip_rel_z = float(mj.data.site_xpos[mj.site_id][2] - mj.data.xanchor[j4_id][2])
+        for k in range(50):
+            mj.send(RobotTarget(pos0, quat0, 0.0, k / 30.0,
+                                wrist_pitch_delta=t_down.wrist_pitch_delta,
+                                wrist_roll_delta=t_down.wrist_roll_delta))
+        down_tool_z = float(mj.data.site_xmat[mj.site_id].reshape(3, 3)[2, 0])
+        down_tip_rel_z = float(mj.data.site_xpos[mj.site_id][2] - mj.data.xanchor[j4_id][2])
+        assert down_tool_z < home_tool_z - 0.35
+        assert down_tip_rel_z < home_tip_rel_z - 0.08  # Tip physically lowers toward table (-Z_world)
+
+        # 2. Physical pitch UP +50 deg -> wrist_pitch_delta > 0 -> MuJoCo gripper tip pitches UP (+Z_world)
+        m_up = TeleopMapper(cfg)
+        m_up.start_homing()
+        for i in range(int(cfg["mapper"]["homing_frames"])):
+            m_up.update(obs_h, i / 30.0)
+        obs_u = make_observation()
+        obs_u.quaternion_xyzw = q_up
+        for i in range(45):
+            t_up = m_up.update(obs_u, 1.0 + i / 30.0)
+        assert math.degrees(t_up.wrist_pitch_delta) > 55.0
+
+        mj.sync_joint_positions(np.array([0.0, 0.70, 0.90, 0.0, 0.0, 0.0]))
+        for k in range(50):
+            mj.send(RobotTarget(pos0, quat0, 0.0, k / 30.0,
+                                wrist_pitch_delta=t_up.wrist_pitch_delta,
+                                wrist_roll_delta=t_up.wrist_roll_delta))
+        up_tool_z = float(mj.data.site_xmat[mj.site_id].reshape(3, 3)[2, 0])
+        up_tip_rel_z = float(mj.data.site_xpos[mj.site_id][2] - mj.data.xanchor[j4_id][2])
+        assert up_tool_z > home_tool_z + 0.25
+        assert up_tip_rel_z > home_tip_rel_z + 0.06
+    finally:
+        mj.close()
+
+
+def test_depth_rescue_maintains_pose_sphere_and_gripper_when_mediapipe_blind(monkeypatch):
+    """When MediaPipe goes blind on a flat hand, DEPTH_RESCUE keeps 3D pose, HUD sphere, and open/close gripper."""
+    with (ROOT / "config" / "hand_teleop.yaml").open(encoding="utf-8") as stream:
+        cfg = yaml.safe_load(stream)
+
+    assert int(cfg["segmentation"]["mp_model_complexity"]) == 0
+    assert np.isclose(cfg["segmentation"]["mp_min_detection_confidence"], 0.30)
+    assert np.isclose(cfg["segmentation"]["mp_min_tracking_confidence"], 0.25)
+    assert np.isclose(cfg["gripper"]["rescue_closed_radius_m"], 0.052)
+    assert np.isclose(cfg["gripper"]["rescue_open_radius_m"], 0.095)
+
+    cfg["segmentation"]["landmark_2d_ema_alpha"] = 1.0
+    monkeypatch.setattr(HandRGBDTracker, "_init_hands", lambda self: None)
+    tracker = HandRGBDTracker(cfg)
+
+    h, w = 240, 320
+    color = np.zeros((h, w, 3), np.uint8)
+    intr = CameraIntrinsics(300.0, 300.0, 160.0, 120.0)
+    uv = _synthetic_jaw_landmarks_uv((160.0, 120.0), 50.0, 0.0)
+    lm_open = _synthetic_3d_hand_landmarks(openness=1.0, handedness="Left")
+
+    def make_depth_disk(center_uv: tuple[float, float], radius_m: float | None, z_m: float = 0.45) -> np.ndarray:
+        depth = np.full((h, w), 1.80, np.float32)  # Background wall outside working range
+        if radius_m is not None:
+            r_px = max(4, int(round(radius_m * intr.fx / z_m)))
+            yy, xx = np.ogrid[:h, :w]
+            mask = (xx - center_uv[0]) ** 2 + (yy - center_uv[1]) ** 2 <= r_px ** 2
+            depth[mask] = z_m
+        return depth
+
+    def run_track_frame(depth_img: np.ndarray):
+        def fake_process(_rgb):
+            box = tracker._current_roi_box or (0, 0, w, h)
+            bw, bh = float(box[2] - box[0]), float(box[3] - box[1])
+            norm_lm = [SimpleNamespace(x=float((u - box[0]) / bw), y=float((v - box[1]) / bh), z=0.0) for u, v in uv]
+            w_lm = [SimpleNamespace(x=float(p[0]), y=float(p[1]), z=float(p[2])) for p in lm_open]
+            return SimpleNamespace(
+                multi_hand_landmarks=[SimpleNamespace(landmark=norm_lm)],
+                multi_hand_world_landmarks=[SimpleNamespace(landmark=w_lm)],
+                multi_handedness=[SimpleNamespace(classification=[SimpleNamespace(label="Right", score=0.99)])],
+            )
+        tracker._hands = SimpleNamespace(process=fake_process)
+        return tracker.process(color, depth_img, intr)
+
+    def run_blind_frame(depth_img: np.ndarray):
+        tracker._hands = SimpleNamespace(process=lambda _: SimpleNamespace(multi_hand_landmarks=[]))
+        return tracker.process(color, depth_img, intr)
+
+    # 1. Establish normal TRACK with an open hand (~0.100 m radius disk -> 90th pct ~0.095 m).
+    open_depth = make_depth_disk((160.0, 120.0), radius_m=0.100, z_m=0.45)
+    for _ in range(8):
+        obs_track = run_track_frame(open_depth)
+    assert obs_track.tracking_mode == "TRACK"
+    assert obs_track.position_m is not None
+    assert obs_track.gripper >= 0.85
+    held_quat = obs_track.quaternion_xyzw.copy()
+
+    # 2. MediaPipe goes blind on flat open hand -> DEPTH_RESCUE keeps 3D pose, HUD sphere, Open >= 0.85, and holds quat.
+    for _ in range(5):
+        obs_open_rescue = run_blind_frame(open_depth)
+    assert obs_open_rescue.tracking_mode == "DEPTH_RESCUE"
+    assert obs_open_rescue.position_m is not None
+    assert np.isclose(obs_open_rescue.position_m[2], 0.45, atol=0.02)
+    assert obs_open_rescue.sphere_center_uv is not None
+    assert obs_open_rescue.sphere_radius_px is not None and obs_open_rescue.sphere_radius_px > 0
+    assert obs_open_rescue.gripper is not None and obs_open_rescue.gripper >= 0.85
+    assert quaternion_angle(obs_open_rescue.quaternion_xyzw, held_quat) < 1e-6
+
+    # 3. Hand closes into a fist (radius ~0.050 m) while still in DEPTH_RESCUE -> gripper smoothly closes to <= 0.15!
+    fist_depth = make_depth_disk((160.0, 120.0), radius_m=0.050, z_m=0.45)
+    for _ in range(50):
+        obs_fist_rescue = run_blind_frame(fist_depth)
+    assert obs_fist_rescue.tracking_mode == "DEPTH_RESCUE"
+    assert obs_fist_rescue.sphere_radius_px is not None and obs_fist_rescue.sphere_radius_px > 0
+    assert obs_fist_rescue.gripper is not None and obs_fist_rescue.gripper <= 0.15
+
+    # 4. Depth blob disappears completely -> cleanly exits DEPTH_RESCUE and falls back to hand lost (SEARCH).
+    empty_depth = make_depth_disk((160.0, 120.0), radius_m=None)
+    for _ in range(int(cfg["segmentation"]["lock_reacquire_frames"]) + 3):
+        obs_lost = run_blind_frame(empty_depth)
+    assert obs_lost.tracking_mode == "SEARCH"
+    assert obs_lost.position_m is None
+
+
+def test_claw_4f_open_close_and_thumb_occlusion_aware_fusion(monkeypatch):
+    """Verify claw_4f open>=0.90, close<=0.05, thumb occlusion rejects LM[4] noise, and 4F backup still closes <=0.15."""
+    with (ROOT / "config" / "hand_teleop.yaml").open(encoding="utf-8") as stream:
+        cfg = yaml.safe_load(stream)
+
+    assert cfg["gripper"]["mode"] == "claw_4f"
+    assert np.isclose(cfg["gripper"]["claw_4f_closed_ratio"], 0.42)
+    assert np.isclose(cfg["gripper"]["claw_4f_open_ratio"], 1.15)
+    assert np.isclose(cfg["gripper"]["curl_closed_cos"], 0.10)
+    assert np.isclose(cfg["gripper"]["curl_open_cos"], 0.85)
+    assert np.isclose(cfg["gripper"]["lock_unlock_delta"], 0.08)
+    assert int(cfg["segmentation"]["mp_model_complexity"]) == 0
+    assert np.isclose(cfg["mapper"]["wrist_pitch_sign"], -1.0)
+
+    monkeypatch.setattr(HandRGBDTracker, "_init_hands", lambda self: None)
+    tracker = HandRGBDTracker(cfg)
+
+    def make_claw_4f(four_open: bool, thumb_open: bool, thumb_behind: bool = False,
+                     thumb_noise: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> tuple[np.ndarray, np.ndarray]:
+        lm = np.zeros((21, 3), dtype=np.float32)
+        lm[0] = [0.0, 0.0, 0.0]
+        mcps = [(5, -0.03), (9, -0.01), (13, 0.01), (17, 0.03)]
+        for mcp, x in mcps:
+            lm[mcp] = [x, -0.08, 0.0]
+            if four_open:
+                lm[mcp + 1] = [x, -0.12, -0.01]
+                lm[mcp + 2] = [x, -0.15, -0.02]
+                lm[mcp + 3] = [x, -0.18, -0.03]
+            else:
+                # 4 fingers curled down toward palm/thumb (cos < 0.0)
+                lm[mcp + 1] = [x, -0.11, -0.02]
+                lm[mcp + 2] = [x, -0.09, -0.04]
+                lm[mcp + 3] = [x, -0.07, -0.03]
+        p_4tips = 0.4 * lm[8] + 0.3 * lm[12] + 0.2 * lm[16] + 0.1 * lm[20]
+        if thumb_open:
+            lm[4] = np.array([-0.09, -0.06, -0.02], dtype=np.float32)  # Wide claw_ratio > 1.25
+        else:
+            lm[4] = p_4tips + np.array([-0.01, 0.01, 0.0], dtype=np.float32)  # Pinched claw_ratio < 0.25
+        if thumb_behind:
+            # Push thumb deeper behind the 4 fingertips (+Z > mean_4f_z + 0.012) + inject noise
+            lm[4] = p_4tips + np.array([thumb_noise[0], thumb_noise[1], 0.04 + thumb_noise[2]], dtype=np.float32)
+
+        # Build matching 2D image coordinates: 4 fingers occupy x in [130..190], y in [40..120]
+        uv = np.zeros((21, 2), dtype=np.float32)
+        uv[0] = [160.0, 180.0]
+        for idx_f, (mcp, x) in enumerate(mcps):
+            u_base = 130.0 + idx_f * 20.0
+            uv[mcp] = [u_base, 120.0]
+            uv[mcp + 1] = [u_base, 95.0 if four_open else 105.0]
+            uv[mcp + 2] = [u_base, 70.0 if four_open else 95.0]
+            uv[mcp + 3] = [u_base, 45.0 if four_open else 90.0]
+        # Visible thumb sits far outside the 4-finger hull; occluded thumb sits inside the hull!
+        uv[4] = [160.0, 85.0] if thumb_behind else [85.0, 115.0]
+        return lm, uv
+
+    # 1. Open 4-finger claw -> Open >= 0.90, Thumb OK
+    lm_open, uv_open = make_claw_4f(four_open=True, thumb_open=True, thumb_behind=False)
+    for _ in range(10):
+        tracker._accept_hand_frame(hand_frame(lm_open), uv_open, lm_open, "Left")
+    assert tracker._last_gripper is not None and tracker._last_gripper >= 0.90
+    assert tracker._thumb_occluded is False
+    assert tracker._thumb_visibility > 0.90
+
+    # 2. Pinch 4 fingers touching thumb tip -> Open <= 0.05
+    lm_closed, uv_closed = make_claw_4f(four_open=False, thumb_open=False, thumb_behind=False)
+    for _ in range(55):
+        tracker._accept_hand_frame(hand_frame(lm_closed), uv_closed, lm_closed, "Left")
+    assert tracker._last_gripper is not None and tracker._last_gripper <= 0.05
+    assert tracker._last_gripper_close >= 0.95
+
+    # 3. Re-open cleanly -> Open >= 0.90
+    for _ in range(55):
+        tracker._accept_hand_frame(hand_frame(lm_open), uv_open, lm_open, "Left")
+    assert tracker._last_gripper >= 0.90
+
+    # 4. Thumb occluded behind 4-finger hull + strong noisy LM[4] jitter while 4 fingers stay straight open:
+    #    thumb_occluded must become True, w_thumb -> 0, and gripper MUST NOT falsely close!
+    noises = [(0.0, 0.0, 0.0), (0.06, -0.05, 0.02), (-0.05, 0.04, 0.01), (0.01, 0.01, 0.0)]
+    for i in range(16):
+        lm_occ, uv_occ = make_claw_4f(four_open=True, thumb_open=False, thumb_behind=True,
+                                      thumb_noise=noises[i % len(noises)])
+        tracker._accept_hand_frame(hand_frame(lm_occ), uv_occ, lm_occ, "Left")
+        assert tracker._last_gripper >= 0.88
+    assert tracker._thumb_occluded is True
+    assert tracker._thumb_visibility < 0.05
+
+    # 5. While thumb remains occluded, curl the 4 front fingers down -> open_4f_backup smoothly closes gripper <= 0.15!
+    lm_occ_close, uv_occ_close = make_claw_4f(four_open=False, thumb_open=True, thumb_behind=True)
+    for _ in range(55):
+        tracker._accept_hand_frame(hand_frame(lm_occ_close), uv_occ_close, lm_occ_close, "Left")
+    assert tracker._thumb_occluded is True
+    assert tracker._last_gripper <= 0.15
+
+    # 6. Verify HUD draw_rgb renders both normal claw line and occluded dashed yellow THUMB_OCC line cleanly
+    canvas = np.zeros((240, 320, 3), np.uint8)
+    obs_vis = HandObservation(mask=np.zeros((240, 320), np.uint8), gripper=1.0, gripper_close=0.0,
+                              claw_ratio=1.20, claw_thumb_tip_uv=(90.0, 120.0), claw_four_tips_uv=(170.0, 120.0),
+                              thumb_occluded=False)
+    rendered_vis = draw_rgb(canvas, obs_vis, CameraIntrinsics(300., 300., 160., 120.))
+    assert int(rendered_vis[120, 130, 1]) > 180  # Green claw line when open
+    obs_occ = HandObservation(mask=np.zeros((240, 320), np.uint8), gripper=1.0, gripper_close=0.0,
+                              claw_ratio=0.30, claw_thumb_tip_uv=(90.0, 120.0), claw_four_tips_uv=(170.0, 120.0),
+                              thumb_occluded=True)
+    rendered_occ = draw_rgb(canvas, obs_occ, CameraIntrinsics(300., 300., 160., 120.))
+    assert int(rendered_occ[120, 170, 1]) > 200 and int(rendered_occ[120, 170, 2]) > 200  # Yellow occluded marker

@@ -7,24 +7,25 @@ camera:
   flip_horizontal: false
   flip_vertical: false
 depth:
+  # Chuyển sang lọc không gian cục bộ theo ROI bàn tay (roi_depth_median_filter) + lọc thời gian Z:GATE/Median-5/One-Euro để giữ độ chính xác Z và đạt 25-30 FPS.
   z_min: 0.18
   z_max: 0.90
-  sdk_spatial: true
+  sdk_spatial: false
   sdk_spatial_magnitude: 2
   sdk_spatial_alpha: 0.5
   sdk_spatial_delta: 20
-  sdk_temporal: true
-  sdk_temporal_alpha: 0.30  # Deeper temporal smoothing to hold Z steady for high-precision TCP.
+  sdk_temporal: false
+  sdk_temporal_alpha: 0.30
   sdk_temporal_delta: 20
   sdk_temporal_holes_fill: 0
   sdk_hole_filling: false  # Do not copy background depth across finger edges.
-  opencv_filter: median
+  opencv_filter: none
   opencv_kernel: 3
   max_filter_delta_m: 0.03  # Keep original depth at sharp foreground edges.
   morphological_closing: false
 segmentation:
   mode: mediapipe_depth  # mediapipe_depth, depth_histogram, or kmeans
-  blind_spot_hold_s: 0.12
+  blind_spot_hold_s: 0.20
   palm_depth_tol_m: 0.045
   histogram_bins: 40
   depth_window_m: 0.09
@@ -35,7 +36,8 @@ segmentation:
   min_hand_area_px: 1000
   max_component_area_ratio: 0.30
   max_jump_px: 110
-  max_depth_jump_m: 0.04
+  max_anchor_jump_px: 85.0
+  max_depth_jump_m: 0.09  # 9 cm/frame allows smooth close-range Z push while gate/glitch still block spikes.
   lock_reacquire_frames: 3
   reacquire_blend_frames: 4
   reacquire_blend_alpha: 0.20
@@ -53,17 +55,31 @@ segmentation:
   landmark_2d_ema_alpha: 0.30
   world_landmark_ema_alpha: 0.65
   max_num_hands: 1
+  mp_model_complexity: 1
+  mp_min_detection_confidence: 0.35
+  mp_min_tracking_confidence: 0.35
+  edge_hold_bottom_ratio: 0.965
+  edge_hold_side_ratio: 0.025
+  roi_depth_median_filter: true
+  rescue_enabled: false
+  rescue_window_radius_px: 125
+  min_rescue_area_px: 600
   low_light_clahe: false
   low_light_threshold: 65
   palm_core_fraction: 0.55
   palm_min_valid_pixels: 18
   depth_anchor_radius_px: 12
   depth_anchor_min_valid_pixels: 8
-  depth_gate_m: 0.035
+  depth_gate_m: 0.065
   depth_gate_min_pixels: 8
-  depth_glitch_m: 0.030
-  depth_glitch_hold_frames: 4
-  depth_percentile: 30
+  depth_glitch_m: 0.060
+  depth_glitch_hold_frames: 2
+  depth_percentile: 50
+  depth_ema_alpha: 0.55
+  pitch_z_hold_enabled: true
+  pitch_z_hold_enter_deg_s: 12.0
+  pitch_z_hold_exit_deg_s: 8.0
+  pitch_z_hold_settle_s: 0.15
   palm_mad_sigma: 3.0
   palm_min_inlier_delta_m: 0.006
   palm_max_inlier_delta_m: 0.04
@@ -72,18 +88,30 @@ segmentation:
   min_component_extent: 0.16
   max_component_aspect: 4.0
 gripper:
-  mode: bounding_sphere  # bounding_sphere (fist=0.0, open=1.0) or pinch (legacy claw)
+  mode: claw_4f  # claw_4f (4-finger + thumb occlusion-aware), bounding_sphere, or pinch
+  claw_4f_closed_ratio: 0.42
+  claw_4f_open_ratio: 1.15
+  curl_closed_cos: 0.10
+  curl_open_cos: 0.85
+  thumb_occ_poly_margin_px: -4.0
+  thumb_occ_depth_margin_m: 0.028
+  thumb_occ_jump_m: 0.045
+  thumb_occ_4f_stable_m: 0.015
+  thumb_vis_ema_alpha: 0.35
+  thumb_occ_threshold: 0.35
+  thumb_occ_hold_4f_delta: 0.06
+  claw_max_weight: 0.80
   sphere_closed_ratio: 0.62
   sphere_open_ratio: 1.02
   sphere_weight: 0.45
-  curl_closed_cos: -0.15
-  curl_open_cos: 0.80
-  lock_unlock_delta: 0.09
+  lock_unlock_delta: 0.08
   lock_deadband: 0.03
   max_gripper_rate_per_s: 1.2
   lock_time_s: 0.25
-  ema_alpha: 0.15
+  ema_alpha: 0.30
   deadzone: 0.03
+  rescue_closed_radius_m: 0.052
+  rescue_open_radius_m: 0.095
 gesture:
   continuous_gripper: true
   claw_open_ratio: 0.80
@@ -96,7 +124,7 @@ gesture:
   grip_release_frames: 2
 orientation:
   mode: hybrid_palm_plane  # hybrid_palm_plane, pca_3d, or none
-  target_hand: null  # Set Right or Left to lock teleop to one hand.
+  target_hand: null  # Set "Left" or "Right" in real operation to lock onto one hand if a second person/hand enters the frame.
   handedness_min_confidence: 0.70
   handedness_vote_frames: 3
   axis_display_length_px: 55
@@ -108,6 +136,8 @@ orientation:
   landmark_async: false
   landmark_cache_frames: 2
   jaw_min_span_px: 12.0
+  knuckle_roll_min_span_px: 18.0
+  jaw_roll_min_span_px: 18.0
   fusion_min_landmarks: 4
   fusion_max_depth_spread_m: 0.08
   fusion_max_angle_deg: 25.0
@@ -126,11 +156,11 @@ filters:
   slerp_alpha: 0.45
   slerp_fast_alpha: 0.85
   slerp_fast_angle_deg: 15.0
-  rotation_outlier_deg: 90.0
-  rotation_outlier_reacquire_frames: 1
-  rotation_outlier_consistency_deg: 25.0
-  rotation_reacquire_max_deg: 180.0
-  max_step_m: 0.010
+  rotation_outlier_deg: 65.0
+  rotation_outlier_reacquire_frames: 3
+  rotation_outlier_consistency_deg: 18.0
+  rotation_reacquire_max_deg: 65.0
+  max_step_m: 0.006
   max_rot_step_deg: 120.0
   gripper_debounce_frames: 2
 vertical_motion:
@@ -144,19 +174,20 @@ mapper:
   calib_auto_hold_s: 0.0
   pitch_only_wrist: false
   wrist_orientation_mode: relative_frame  # relative_frame (R_rel = R_home.T @ R_hand), world_3d, or jaw_2d
+  roll_source: knuckle_2d  # knuckle_2d (2D LM[5]-LM[17], immune to 3D flip) or relative_frame
   absolute_wrist_angles: false
-  wrist_pitch_sign: 1.0
+  wrist_pitch_sign: -1.0
   wrist_roll_sign: 1.0
   wrist_angle_ema_alpha: 0.22
   wrist_pitch_ema_alpha: 0.22
   wrist_roll_ema_alpha: 0.14
   wrist_deadzone_deg: 4.0
   wrist_pitch_deadzone_deg: 3.5
-  wrist_roll_deadzone_deg: 10.0
+  wrist_roll_deadzone_deg: 14.0
   wrist_pitch_limit_deg: 80.0
   wrist_roll_limit_deg: 110.0
   wrist_roll_high_pitch_deg: 70.0
-  pitch_scale: 1.55
+  pitch_scale: 1.8
   max_pitch_rad: 1.05
   pitch_sign: 1.0
   pitch_deadzone_rad: 0.05
@@ -164,7 +195,15 @@ mapper:
   pitch_beta: 1.40
   pitch_d_cutoff: 1.0
   pitch_max_step_rad: 0.14
-  roll_scale: 1.35
+  roll_scale: 2.0
+  roll_unlock_deg: 16.0
+  roll_unlock_frames: 3
+  roll_unlock_time_s: 0.18
+  roll_settle_deg: 4.5
+  roll_settle_time_s: 0.18
+  roll_suppress_hand_speed_m_s: 0.16
+  roll_suppress_pitch_speed_deg_s: 45.0
+  jaw_roll_min_span_px: 18.0
   max_roll_rad: 2.60
   roll_sign: 1.0
   roll_deadzone_rad: 0.04
@@ -176,7 +215,9 @@ mapper:
   homing_frames: 5
   homing_max_spread_m: 0.025
   homing_max_angle_deg: 18.0
-  position_scale: 1.2
+  auto_pause_on_loss_s: 0.6  # Auto-transition TRACKING -> PAUSED after continuous hand loss to prevent chasing old home.
+  position_scale: 1.25
+  position_scale_xyz: [1.2, 1.2, 1.65]
   rot_scale: 1.0
   max_wrist_angle_deg: 150.0
   camera_preset: front_facing
@@ -188,12 +229,24 @@ mapper:
   home_quaternion_xyzw: [0.0, 0.0, 0.0, 1.0]
   workspace_m:
     min: [-0.40, -0.35, 0.06]
-    max: [0.45, 0.35, 0.55]
-  workspace_radius_m: [0.15, 0.40]
+    max: [0.52, 0.40, 0.55]
+  workspace_radius_m: [0.12, 0.52]
   rotation_axes_enabled: [true, true, true]
   lock_wrist_orientation: false
 mujoco:
   model_path: ~/ReBot_Arm_DigitalTwin_RS/rebotarm_ros2_RS/src/rebotarm_mujoco_rs/models/rs_grasp_scene.xml
+  ik_solver: mink
+  mink_solver: daqp
+  mink_iters: 10
+  mink_dt: 0.035
+  mink_damping: 0.005
+  mink_pos_cost: 5.0
+  mink_pitch_cost: 0.25
+  mink_posture_cost: 0.015
+  mink_posture_j2_j3_rad: [0.85, 1.25]
+  mink_j5_slack_deg: 0.0
+  mink_collision_avoidance: true
+  mink_collision_min_dist_m: 0.02
   position_only: false
   max_dq_rad: 0.35
   wrist_bind_joints: []
@@ -271,3 +324,22 @@ b601_rs:
   safe_home_tolerance_deg: 2.5
   safe_home_timeout_s: 12.0
   release_torque_on_exit: true
+sim_overrides:
+  # Pure MuJoCo simulation overrides (--sim-mujoco only; NEVER applied to --b601-rs or --leader-3215).
+  segmentation:
+    landmark_2d_ema_alpha: 0.75
+    depth_ema_alpha: 0.75
+    position_median_window: 3
+  filters:
+    max_step_m: 0.12
+    min_cutoff: 2.0
+    beta: 2.5
+  mujoco:
+    max_dq_rad: 1.0
+    max_joint_step: 0.60
+    max_pitch_step: 0.55
+    max_wrist_step: 0.80
+    max_branch_jump_rad: 0.90
+    goal_smooth_alpha: [1.0, 1.0, 1.0, 0.95, 0.95, 0.95]
+    joint_kp: [320.0, 350.0, 320.0, 120.0, 140.0, 70.0]
+    joint_kd: [18.0, 20.0, 18.0, 7.0, 8.0, 4.0]

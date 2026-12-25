@@ -78,6 +78,7 @@ class TeleopMapper:
         self.home_hand_quat: np.ndarray | None = None
         self.home_palm_axes: tuple[np.ndarray, np.ndarray] | None = None
         self.home_jaw_roll_rad: float | None = None
+        self.home_knuckle_roll_2d: float | None = None
         self.home_wrist_pitch_3d: float | None = None
         self.home_wrist_roll_3d: float | None = None
         self.home_robot_pos = np.asarray(self.mapper["home_position_m"], dtype=float)
@@ -90,6 +91,7 @@ class TeleopMapper:
         self.last_raw_target_position_m: np.ndarray | None = None
         self.last_workspace_clamped = False
         self.hand_lost = False
+        self._hand_lost_since: float | None = None
         self._calib_pose_since: float | None = None
         self._wrist_raw_reference = np.zeros(2, dtype=np.float32)
         self._wrist_deltas = np.zeros(2, dtype=np.float32)
@@ -110,7 +112,33 @@ class TeleopMapper:
             float(self.mapper.get("roll_min_cutoff", filters_cfg.get("min_cutoff", 1.1))),
             float(self.mapper.get("roll_beta", filters_cfg.get("beta", 1.8))),
             float(self.mapper.get("roll_d_cutoff", filters_cfg.get("d_cutoff", 1.0))))
+        self._roll_hard_locked = False
+        self._roll_reanchor_on_next = False
         self._reset_wrist_state()
+
+    @property
+    def roll_lock_state(self) -> str:
+        """Detailed HUD status label for J6 roll lock ('ROT', 'LOCK:dR', 'LOCK:SPAN', 'LOCK:PSPD', 'LOCK:HSPD')."""
+        if self._roll_hard_locked:
+            return "HARD"
+        if self._roll_lock_state == "ROTATING":
+            return "ROT"
+        return f"LOCK:{self._roll_lock_reason}"
+
+    @property
+    def roll_raw_deg(self) -> float | None:
+        """Latest raw relative roll angle in degrees for HUD diagnostics."""
+        return self._roll_raw_deg
+
+    def toggle_roll_lock(self) -> bool:
+        """Toggle manual hard lock on wrist roll J6 at its current angle (or 0.0)."""
+        self._roll_hard_locked = not self._roll_hard_locked
+        self._roll_unlock_streak = 0
+        self._roll_settle_since = None
+        self._roll_lock_state = "LOCKED"
+        self._roll_locked_output_rad = float(self._wrist_deltas[1])
+        self._roll_reanchor_on_next = not self._roll_hard_locked
+        return self._roll_hard_locked
 
     def _reset_wrist_state(self) -> None:
         self._prev_roll_rad: float | None = None
@@ -119,6 +147,17 @@ class TeleopMapper:
         self._wrist_deltas.fill(0.0)
         self._pitch_one_euro.reset()
         self._roll_one_euro.reset()
+        self._roll_lock_state = "LOCKED"
+        self._roll_lock_reason = "dR"
+        self._roll_raw_deg: float | None = None
+        self._roll_locked_input_rad = 0.0
+        self._roll_locked_output_rad = 0.0
+        self._roll_unlock_streak = 0
+        self._roll_settle_since: float | None = None
+        self._prev_hand_pos_for_roll: np.ndarray | None = None
+        self._prev_hand_time_for_roll: float | None = None
+        self._prev_pitch_for_roll: float | None = None
+        self._roll_reanchor_on_next = False
 
     def reset(self) -> None:
         """Enter IDLE and clear all tracking and filter history."""
@@ -130,6 +169,7 @@ class TeleopMapper:
         self.home_hand_pos = self.home_hand_quat = None
         self.home_palm_axes = None
         self.home_jaw_roll_rad = None
+        self.home_knuckle_roll_2d = None
         self.home_wrist_pitch_3d = None
         self.home_wrist_roll_3d = None
         self.home_robot_pos = np.asarray(self.mapper["home_position_m"], dtype=float)
@@ -138,7 +178,9 @@ class TeleopMapper:
         self.last_raw_target_position_m = None
         self.last_workspace_clamped = False
         self.hand_lost = False
+        self._hand_lost_since = None
         self._calib_pose_since = None
+        self._roll_hard_locked = False
         self._reset_wrist_state()
         self.filter.reset()
         self.gripper = GripperHysteresis(self.config["filters"]["gripper_debounce_frames"])
@@ -146,6 +188,7 @@ class TeleopMapper:
     def start_homing(self) -> None:
         """Collect ten stable frames against the current robot pose."""
         self._calib_pose_since = None
+        self._hand_lost_since = None
         if hasattr(self.sink, "robot_home_pose"):
             self.home_robot_pos, self.home_robot_quat = self.sink.robot_home_pose()
         elif self.last_target is not None:
@@ -157,6 +200,7 @@ class TeleopMapper:
         self._wrist_roll_3d_samples.clear()
         self.home_palm_axes = None
         self.home_jaw_roll_rad = None
+        self.home_knuckle_roll_2d = None
         self.home_wrist_pitch_3d = None
         self.home_wrist_roll_3d = None
         self.filter.reset()
@@ -174,6 +218,11 @@ class TeleopMapper:
             self.home_hand_quat = unit_quaternion(observation.quaternion_xyzw)
             self.home_palm_axes = self._palm_axes(observation)
             self.home_jaw_roll_rad = observation.jaw_roll_rad
+            self.home_knuckle_roll_2d = (
+                float(observation.jaw_roll_rad)
+                if observation.jaw_roll_rad is not None and math.isfinite(observation.jaw_roll_rad)
+                else None
+            )
             self.home_wrist_pitch_3d = observation.wrist_pitch_3d_rad
             self.home_wrist_roll_3d = observation.wrist_roll_3d_rad
             if hasattr(self.sink, "robot_home_pose"):
@@ -183,6 +232,7 @@ class TeleopMapper:
                 self.home_robot_quat = self.last_target.quaternion_xyzw.copy()
             self.filter.reset()
             self._reset_wrist_state()
+            self._hand_lost_since = None
             self.last_raw_target_position_m = None
             self.state = TeleopState.TRACKING
 
@@ -277,6 +327,7 @@ class TeleopMapper:
                 math.atan2(float(np.mean([math.sin(a) for a in valid_jaw])),
                            float(np.mean([math.cos(a) for a in valid_jaw])))
                 if valid_jaw else None)
+            self.home_knuckle_roll_2d = self.home_jaw_roll_rad
             valid_p3d = [a for a in self._wrist_pitch_3d_samples if a is not None]
             self.home_wrist_pitch_3d = (
                 math.atan2(float(np.mean([math.sin(a) for a in valid_p3d])),
@@ -311,6 +362,11 @@ class TeleopMapper:
                     self.home_hand_quat = unit_quaternion(observation.quaternion_xyzw)
                     self.home_palm_axes = self._palm_axes(observation)
                     self.home_jaw_roll_rad = observation.jaw_roll_rad
+                    self.home_knuckle_roll_2d = (
+                        float(observation.jaw_roll_rad)
+                        if observation.jaw_roll_rad is not None and math.isfinite(observation.jaw_roll_rad)
+                        else None
+                    )
                     self.samples.clear()
                     self._jaw_roll_samples.clear()
                     self.last_target = None
@@ -333,7 +389,16 @@ class TeleopMapper:
                 self.sink.hold()
             return self.last_target
         if observation.position_m is None or self.home_hand_pos is None:
-            self._reset_wrist_state()
+            self._prev_hand_pos_for_roll = None
+            self._prev_hand_time_for_roll = None
+            self._prev_pitch_for_roll = None
+            self._roll_unlock_streak = 0
+            if self._hand_lost_since is None:
+                self._hand_lost_since = timestamp
+            auto_pause_s = float(self.mapper.get("auto_pause_on_loss_s", 0.6))
+            if auto_pause_s > 0.0 and (timestamp - self._hand_lost_since) >= auto_pause_s:
+                self.state = TeleopState.PAUSED
+                self._hand_lost_since = None
             if hasattr(self.sink, "hold"):
                 self.sink.hold()
             if self.last_target is not None:
@@ -343,9 +408,15 @@ class TeleopMapper:
                                    self.last_target.wrist_roll_delta,
                                    self.last_target.gripper_close)
             return None
+        self._hand_lost_since = None
         delta_pos = observation.position_m - self.home_hand_pos
         delta_pos[np.abs(delta_pos) < float(self.config["filters"].get("pos_deadzone_m", 0.004))] = 0.
-        position = self.home_robot_pos + float(self.mapper["position_scale"]) * self.axis @ delta_pos
+        pos_scale_xyz = self.mapper.get("position_scale_xyz")
+        if pos_scale_xyz is not None and len(pos_scale_xyz) == 3:
+            scale_vec = np.asarray(pos_scale_xyz, dtype=float)
+        else:
+            scale_vec = np.full(3, float(self.mapper.get("position_scale", 1.0)), dtype=float)
+        position = self.home_robot_pos + scale_vec * (self.axis @ delta_pos)
         position = self._clamp_workspace(position)
         raw_ws_clamped = self.last_workspace_clamped
         self.last_raw_target_position_m = position.copy()
@@ -424,34 +495,143 @@ class TeleopMapper:
                 d_pitch = None
 
             if direct_roll:
-                # Apply roll deadzone BEFORE scaling so crossing 10 deg starts smoothly at 0 deg (no step jump).
-                r_signed = r_rel_angle * r_sign
-                r_excess = 0.0 if abs(r_signed) <= r_db_rad else r_signed - math.copysign(r_db_rad, r_signed)
-                db_r = float(np.clip(r_excess * float(self.mapper.get("roll_scale", 1.0)), -r_lim, r_lim))
-                high_p_deg = float(self.mapper.get("wrist_roll_high_pitch_deg", 70.0))
-                gimbal_hold_deg = float(self.mapper.get("wrist_roll_gimbal_hold_deg", 78.0))
-                abs_p_deg = math.degrees(pitch_abs_rad)
+                roll_source = str(self.mapper.get("roll_source", "knuckle_2d")).lower()
+                roll_scale = float(self.mapper.get("roll_scale", 1.0))
+                roll_unlock_rad = math.radians(float(self.mapper.get("roll_unlock_deg", 16.0)))
+                roll_unlock_frames = max(1, int(self.mapper.get("roll_unlock_frames", 3)))
+                roll_settle_rad = math.radians(float(self.mapper.get("roll_settle_deg", 4.5)))
+                roll_settle_time_s = float(self.mapper.get("roll_settle_time_s", 0.18))
+                roll_suppress_speed = float(self.mapper.get("roll_suppress_hand_speed_m_s", 0.16))
+                roll_suppress_pitch_speed = float(self.mapper.get("roll_suppress_pitch_speed_deg_s", 45.0))
                 prev_r = float(self._wrist_deltas[1])
-                if use_relative_frame and abs_p_deg > gimbal_hold_deg:
-                    # Freeze roll near +/-90 deg pitch gimbal singularity.
-                    cand_r = prev_r
+
+                # Tính vận tốc tịnh tiến tay và tốc độ thay đổi Pitch để chặn mở khóa J6 ngoài ý muốn.
+                hand_pos_now = np.asarray(observation.position_m, dtype=float)
+                cur_pitch_rad = float(d_pitch) if d_pitch is not None else 0.0
+                if self._prev_hand_pos_for_roll is not None and self._prev_hand_time_for_roll is not None:
+                    dt_roll = float(timestamp - self._prev_hand_time_for_roll)
+                    hand_speed_m_s = (
+                        float(np.linalg.norm(hand_pos_now - self._prev_hand_pos_for_roll) / dt_roll)
+                        if dt_roll > 1e-4 else 0.0
+                    )
+                    pitch_speed_deg_s = (
+                        abs(math.degrees(cur_pitch_rad - self._prev_pitch_for_roll)) / dt_roll
+                        if (self._prev_pitch_for_roll is not None and dt_roll > 1e-4) else 0.0
+                    )
                 else:
-                    r_alpha = r_ema
-                    if abs_p_deg > high_p_deg:
-                        r_alpha = r_ema * max(0.15, 1.0 - (abs_p_deg - high_p_deg) / 25.0)
-                    cand_r = prev_r + r_alpha * (db_r - prev_r)
-                    r_hold_band = min(0.35 * r_db_rad, math.radians(0.8))
-                    if prev_r != 0.0 and abs(db_r - prev_r) < r_hold_band and abs(db_r) > 1e-6:
-                        cand_r = prev_r
-                    r_step = float(self._wrist_step[1])
-                    if math.isfinite(r_step):
-                        cand_r = float(np.clip(cand_r, prev_r - r_step, prev_r + r_step))
-                    cand_r = float(np.clip(cand_r, -r_lim, r_lim))
+                    hand_speed_m_s = 0.0
+                    pitch_speed_deg_s = 0.0
+                self._prev_hand_pos_for_roll = hand_pos_now.copy()
+                self._prev_hand_time_for_roll = float(timestamp)
+                self._prev_pitch_for_roll = cur_pitch_rad
+
+                r_rel_raw: float | None = None
+                span_ok = True
+                r_alpha = r_ema
+                if roll_source in ("knuckle_2d", "jaw_2d"):
+                    # Dùng góc 2D từ trục càng cua dài (p_fingers - p_thumb) miễn nhiễm ảo giác lật 3D.
+                    jaw_ang = observation.jaw_roll_rad
+                    has_2d_span = bool(observation.landmarks_uv is not None or observation.jaw_span_px > 0.0)
+                    span_ok = bool(observation.jaw_span_ok) if has_2d_span else True
+                    if jaw_ang is not None and math.isfinite(jaw_ang):
+                        ang = float(jaw_ang)
+                        if self.home_knuckle_roll_2d is None:
+                            self.home_knuckle_roll_2d = ang
+                        r_rel_raw = math.atan2(
+                            math.sin(ang - self.home_knuckle_roll_2d),
+                            math.cos(ang - self.home_knuckle_roll_2d),
+                        )
+                    else:
+                        span_ok = False
+                else:
+                    high_p_deg = float(self.mapper.get("wrist_roll_high_pitch_deg", 70.0))
+                    gimbal_hold_deg = float(self.mapper.get("wrist_roll_gimbal_hold_deg", 78.0))
+                    abs_p_deg = math.degrees(pitch_abs_rad)
+                    if not (use_relative_frame and abs_p_deg > gimbal_hold_deg):
+                        r_rel_raw = r_rel_angle
+                        if abs_p_deg > high_p_deg:
+                            r_alpha = r_ema * max(0.15, 1.0 - (abs_p_deg - high_p_deg) / 25.0)
+
+                if r_rel_raw is not None:
+                    raw_in = r_rel_raw * roll_scale * r_sign
+                    self._roll_raw_deg = math.degrees(raw_in)
+                else:
+                    raw_in = None
+                    self._roll_raw_deg = None
+
+                if self._roll_hard_locked:
+                    self._roll_lock_state = "LOCKED"
+                    self._roll_lock_reason = "dR"
+                    self._roll_unlock_streak = 0
+                    self._roll_settle_since = None
+                    cand_r = self._roll_locked_output_rad
+                elif raw_in is None or not span_ok:
+                    self._roll_lock_reason = "SPAN"
+                    self._roll_unlock_streak = max(0, self._roll_unlock_streak - 1)
+                    cand_r = self._roll_locked_output_rad if self._roll_lock_state == "LOCKED" else prev_r
+                else:
+                    if self._roll_reanchor_on_next:
+                        self._roll_locked_input_rad = raw_in
+                        self._roll_reanchor_on_next = False
+                        self._roll_unlock_streak = 0
+                    if self._roll_lock_state == "LOCKED":
+                        delta_from_lock = raw_in - self._roll_locked_input_rad
+                        if abs(roll_scale - 1.0) < 1e-6:
+                            delta_from_lock = math.atan2(math.sin(delta_from_lock), math.cos(delta_from_lock))
+                        if hand_speed_m_s > roll_suppress_speed:
+                            self._roll_lock_reason = "HSPD"
+                            self._roll_unlock_streak = max(0, self._roll_unlock_streak - 1)
+                        elif pitch_speed_deg_s > roll_suppress_pitch_speed:
+                            self._roll_lock_reason = "PSPD"
+                            self._roll_unlock_streak = max(0, self._roll_unlock_streak - 1)
+                        elif abs(delta_from_lock) < roll_unlock_rad:
+                            self._roll_lock_reason = "dR"
+                            self._roll_unlock_streak = max(0, self._roll_unlock_streak - 1)
+                        else:
+                            self._roll_lock_reason = "dR"
+                            self._roll_unlock_streak += 1
+                            if self._roll_unlock_streak >= roll_unlock_frames:
+                                self._roll_lock_state = "ROTATING"
+                                self._roll_unlock_streak = 0
+                                self._roll_settle_since = None
+                                # Dịch mốc khóa tới mép ngưỡng mở khóa để quay mượt từ 0 độ dư, không nhảy bậc.
+                                self._roll_locked_input_rad = self._roll_locked_input_rad + math.copysign(
+                                    roll_unlock_rad, delta_from_lock
+                                )
+                        cand_r = self._roll_locked_output_rad
+                    else:
+                        rel_from_unlock = raw_in - self._roll_locked_input_rad
+                        if abs(roll_scale - 1.0) < 1e-6:
+                            rel_from_unlock = math.atan2(math.sin(rel_from_unlock), math.cos(rel_from_unlock))
+                        target_r = float(np.clip(
+                            self._roll_locked_output_rad + rel_from_unlock,
+                            -r_lim, r_lim,
+                        ))
+                        cand_r = prev_r + r_alpha * (target_r - prev_r)
+                        r_step = float(self._wrist_step[1])
+                        if math.isfinite(r_step):
+                            cand_r = float(np.clip(cand_r, prev_r - r_step, prev_r + r_step))
+                        cand_r = float(np.clip(cand_r, -r_lim, r_lim))
+                        if abs(target_r - cand_r) < roll_settle_rad:
+                            if self._roll_settle_since is None:
+                                self._roll_settle_since = float(timestamp)
+                            elif float(timestamp) - self._roll_settle_since >= roll_settle_time_s:
+                                # Giữ nguyên góc cand_r vừa xoay được khi khóa lại (không giật về 0).
+                                self._roll_lock_state = "LOCKED"
+                                self._roll_lock_reason = "dR"
+                                self._roll_locked_output_rad = cand_r
+                                self._roll_locked_input_rad = raw_in
+                                self._roll_settle_since = None
+                                self._roll_unlock_streak = 0
+                        else:
+                            self._roll_settle_since = None
                 self._wrist_deltas[1] = cand_r
                 d_roll = cand_r
             elif lock_wrist_roll:
                 self._wrist_raw_reference[1] = 0.0
                 self._wrist_deltas[1] = 0.0
+                self._roll_lock_state = "LOCKED"
+                self._roll_locked_output_rad = 0.0
                 d_roll = 0.0
             else:
                 d_roll = None
