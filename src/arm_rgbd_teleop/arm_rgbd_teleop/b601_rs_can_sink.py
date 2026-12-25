@@ -322,16 +322,18 @@ class B601RsCanBus:
         gripper_pos: float | None = None,
         gripper_kp: float = 20.0,
         gripper_kd: float = 2.0,
+        arm_vel: np.ndarray | None = None,
     ) -> dict[int, float]:
-        """Transmit one 125 Hz MIT frame batch (v_des=0) and drain feedback queue."""
+        """Transmit one 125 Hz MIT frame batch (with optional velocity feedforward) and drain feedback queue."""
         out: dict[int, float] = {}
         with self._lock:
             for idx, mid in enumerate(self.arm_ids):
                 if not enabled_joints[idx]:
                     continue
+                v_des = float(arm_vel[idx]) if arm_vel is not None else 0.0
                 self._motors[mid].send_mit(
                     float(arm_pos[idx]),
-                    0.0,
+                    v_des,
                     float(arm_kp[idx]),
                     float(arm_kd[idx]),
                     float(arm_tau[idx]),
@@ -475,8 +477,11 @@ class B601RsCanSink(RobotCommandSink):
         self.max_speed_ceiling_deg_s = float(
             np.clip(self.cfg.get("max_speed_ceiling_deg_s", 90.0), 15.0, 120.0)
         )
-        self.max_accel_deg_s2 = float(np.clip(self.cfg.get("max_accel_deg_s2", 60.0), 10.0, 400.0))
+        self.max_accel_deg_s2 = float(np.clip(self.cfg.get("max_accel_deg_s2", 32.0), 5.0, 400.0))
         self.max_accel_rad_s2 = math.radians(self.max_accel_deg_s2)
+        self.target_smooth_tau_s = float(np.clip(self.cfg.get("target_smooth_tau_s", 0.085), 0.0, 0.5))
+        self.tau_ff_ema_alpha = float(np.clip(self.cfg.get("tau_ff_ema_alpha", 0.25), 0.02, 1.0))
+        self.use_vel_feedforward = bool(self.cfg.get("use_vel_feedforward", True))
         self.max_ik_jump_rad = float(np.clip(self.cfg.get("max_ik_jump_rad", 0.45), 0.10, 1.50))
         self.max_step_rad = float(np.clip(self.cfg.get("max_step_rad", 0.03), 0.002, 0.15))
         self.max_speed_deg_s = 10.0
@@ -522,7 +527,9 @@ class B601RsCanSink(RobotCommandSink):
         self._last_sim_q = np.zeros(6, dtype=float)
         self._has_prev_sim_q = False
         self._last_tau_ff = np.zeros(6, dtype=float)
+        self._tau_ff_filtered: np.ndarray | None = None
         self._last_motor_cmd_q = np.zeros(6, dtype=float)
+        self._last_motor_cmd_vel = np.zeros(6, dtype=float)
         self._arm_vel_rad_s = np.zeros(6, dtype=float)
         self.last_ik_jump_rejected = False
         self.last_max_dq_deg_s = 0.0
@@ -534,6 +541,7 @@ class B601RsCanSink(RobotCommandSink):
         self._measured_arm_q = init_arm_q.copy()
         self._current_cmd_q = np.clip(init_arm_q, self.joint_lower_rad, self.joint_upper_rad)
         self._desired_q = self._current_cmd_q.copy()
+        self._filtered_desired_q = self._current_cmd_q.copy()
         self._measured_gripper_rad = init_grip_rad
         self._current_cmd_gripper_rad = init_grip_rad
         self._desired_gripper_rad = init_grip_rad
@@ -809,6 +817,9 @@ class B601RsCanSink(RobotCommandSink):
     def _arm_motors_at_current_pose_locked(self) -> tuple[np.ndarray, float]:
         """Read fresh physical angles on IDs 1..7, pre-load MIT + gravity FF, and enable zero-jump."""
         if self.dry_run or self.bus is None:
+            self._filtered_desired_q = self._current_cmd_q.copy()
+            self._tau_ff_filtered = None
+            self._last_motor_cmd_vel[:] = 0.0
             self.torque_armed = True
             self.last_fault = ""
             return self._current_cmd_q.copy(), self._current_cmd_gripper_rad
@@ -854,6 +865,9 @@ class B601RsCanSink(RobotCommandSink):
         self._measured_arm_q = urdf_q_clamped.copy()
         self._current_cmd_q = urdf_q_clamped.copy()
         self._desired_q = urdf_q_clamped.copy()
+        self._filtered_desired_q = urdf_q_clamped.copy()
+        self._tau_ff_filtered = tau_ff.copy()
+        self._last_motor_cmd_vel[:] = 0.0
         self._arm_vel_rad_s[:] = 0.0
         self._has_prev_sim_q = False
         self.last_ik_jump_rejected = False
@@ -876,6 +890,7 @@ class B601RsCanSink(RobotCommandSink):
                 return True
             self._tracking_active = False
             self._desired_q = np.zeros(6, dtype=float)
+            self._filtered_desired_q = np.zeros(6, dtype=float)
             self._returning_home = True
             prev_speed = self.max_speed_deg_s
             # Ensure safe_home progresses at a calm, predictable speed even if user set 5 deg/s or 80 deg/s.
@@ -934,6 +949,9 @@ class B601RsCanSink(RobotCommandSink):
         self.torque_armed = False
         self._tracking_active = False
         self._returning_home = False
+        self._filtered_desired_q = self._current_cmd_q.copy()
+        self._tau_ff_filtered = None
+        self._last_motor_cmd_vel[:] = 0.0
         self._arm_vel_rad_s[:] = 0.0
         self._has_prev_sim_q = False
         self.last_max_dq_deg_s = 0.0
@@ -967,6 +985,7 @@ class B601RsCanSink(RobotCommandSink):
         with self._lock:
             self._tracking_active = False
             self._desired_q = np.zeros(6, dtype=float)
+            self._filtered_desired_q = np.zeros(6, dtype=float)
             self._returning_home = True
             self._arm_vel_rad_s[:] = 0.0
             self._has_prev_sim_q = False
@@ -981,7 +1000,9 @@ class B601RsCanSink(RobotCommandSink):
                 self._tracking_active = False
                 self._returning_home = False
                 self._desired_q = self._current_cmd_q.copy()
+                self._filtered_desired_q = self._current_cmd_q.copy()
                 self._desired_gripper_rad = self._current_cmd_gripper_rad
+                self._last_motor_cmd_vel[:] = 0.0
                 self._arm_vel_rad_s[:] = 0.0
                 self._has_prev_sim_q = False
                 align_q = self._current_cmd_q.copy()
@@ -1020,9 +1041,19 @@ class B601RsCanSink(RobotCommandSink):
                     self._has_prev_sim_q = True
                     self._desired_q = np.clip(sim_q, self.joint_lower_rad, self.joint_upper_rad)
 
-            # 1. Velocity + acceleration-limited arm trajectory (smooth ~10 deg/s, zero overshoot/jerk)
+            # 1. 125 Hz first-order LPF on desired joint target (turns ~10 Hz camera steps into smooth curve;
+            #    bypassed during Safe Home so return to [0..0] has zero extra lag) + velocity/accel limiter.
             desired_clamped = np.clip(self._desired_q, self.joint_lower_rad, self.joint_upper_rad)
-            arm_delta = desired_clamped - self._current_cmd_q
+            if self._returning_home or self.target_smooth_tau_s <= 1e-6:
+                self._filtered_desired_q = desired_clamped.copy()
+            else:
+                alpha_q = dt_clamped / (self.target_smooth_tau_s + dt_clamped)
+                self._filtered_desired_q = np.clip(
+                    self._filtered_desired_q + alpha_q * (desired_clamped - self._filtered_desired_q),
+                    self.joint_lower_rad,
+                    self.joint_upper_rad,
+                )
+            arm_delta = self._filtered_desired_q - self._current_cmd_q
             max_vel = self.max_speed_rad_s
             max_accel = self.max_accel_rad_s2
             v_stop = np.sqrt(2.0 * max_accel * np.abs(arm_delta))
@@ -1045,6 +1076,7 @@ class B601RsCanSink(RobotCommandSink):
             )
             if self._returning_home and np.all(np.abs(self._current_cmd_q) <= 1e-4):
                 self._current_cmd_q[:] = 0.0
+                self._filtered_desired_q[:] = 0.0
                 self._arm_vel_rad_s[:] = 0.0
                 self._returning_home = False
 
@@ -1063,14 +1095,30 @@ class B601RsCanSink(RobotCommandSink):
                 )
             )
 
-            # 3. Gravity feedforward g(q) using fresh feedback when close & valid, else current reference
+            # 3. Gravity feedforward g(q) using fresh feedback when close & valid, smoothed with 125 Hz EMA
             q_for_gravity = self._current_cmd_q.copy()
             close_mask = np.abs(self._measured_arm_q - self._current_cmd_q) < 0.40
             q_for_gravity = np.where(close_mask, self._measured_arm_q, self._current_cmd_q)
-            tau_ff = self._compute_motor_gravity_torques(q_for_gravity)
+            raw_tau_ff = self._compute_motor_gravity_torques(q_for_gravity)
+            if self._tau_ff_filtered is None:
+                self._tau_ff_filtered = raw_tau_ff.copy()
+            else:
+                a_tau = self.tau_ff_ema_alpha
+                self._tau_ff_filtered = a_tau * raw_tau_ff + (1.0 - a_tau) * self._tau_ff_filtered
+            tau_ff = np.clip(
+                self._tau_ff_filtered,
+                -self.gravity_torque_limit_nm,
+                self.gravity_torque_limit_nm,
+            )
             motor_cmd_q = self._urdf_to_motor_arm(self._current_cmd_q)
+            motor_cmd_vel = (
+                np.clip(self._arm_vel_rad_s, -self.max_speed_rad_s, self.max_speed_rad_s) * self.joint_signs
+                if self.use_vel_feedforward
+                else np.zeros(6, dtype=float)
+            )
             self._last_tau_ff = tau_ff.copy()
             self._last_motor_cmd_q = motor_cmd_q.copy()
+            self._last_motor_cmd_vel = motor_cmd_vel.copy()
 
             if not self.dry_run and self.bus is not None:
                 fb = self.bus.send_mit_cycle(
@@ -1086,6 +1134,7 @@ class B601RsCanSink(RobotCommandSink):
                     ),
                     gripper_kp=self.gripper_mit_kp,
                     gripper_kd=self.gripper_mit_kd,
+                    arm_vel=(motor_cmd_vel if self.use_vel_feedforward else None),
                 )
                 for idx, mid in enumerate(self.arm_motor_ids):
                     if mid in fb:
@@ -1132,7 +1181,9 @@ class B601RsCanSink(RobotCommandSink):
                 # Immediately freeze physical arm & gripper on hand loss instead of drifting.
                 self._tracking_active = False
                 self._desired_q = self._current_cmd_q.copy()
+                self._filtered_desired_q = self._current_cmd_q.copy()
                 self._desired_gripper_rad = self._current_cmd_gripper_rad
+                self._last_motor_cmd_vel[:] = 0.0
                 self._arm_vel_rad_s[:] = 0.0
                 self._has_prev_sim_q = False
             else:
@@ -1157,7 +1208,9 @@ class B601RsCanSink(RobotCommandSink):
             self._tracking_active = False
             if not self._returning_home:
                 self._desired_q = self._current_cmd_q.copy()
+                self._filtered_desired_q = self._current_cmd_q.copy()
                 self._desired_gripper_rad = self._current_cmd_gripper_rad
+                self._last_motor_cmd_vel[:] = 0.0
                 self._arm_vel_rad_s[:] = 0.0
                 self._has_prev_sim_q = False
         if getattr(self.mujoco_sink, "_headless", False):

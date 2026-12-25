@@ -336,11 +336,14 @@ b601_rs:
   max_speed_deg_s: 10.0
   min_speed_deg_s: 5.0
   max_speed_ceiling_deg_s: 90.0
-  max_accel_deg_s2: 60.0
+  max_accel_deg_s2: 32.0
+  target_smooth_tau_s: 0.085
+  tau_ff_ema_alpha: 0.25
+  use_vel_feedforward: true
   max_ik_jump_rad: 0.45
   max_step_rad: 0.03
-  mit_kp: [80.0, 150.0, 150.0, 50.0, 50.0, 50.0]
-  mit_kd: [5.0, 10.0, 10.0, 5.0, 4.0, 4.0]
+  mit_kp: [60.0, 115.0, 115.0, 40.0, 38.0, 38.0]
+  mit_kd: [5.5, 10.5, 10.5, 4.8, 4.0, 4.0]
   use_gravity_feedforward: true
   gravity_scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
   gravity_torque_limit_nm: [10.0, 24.0, 18.0, 6.0, 4.0, 2.0]
