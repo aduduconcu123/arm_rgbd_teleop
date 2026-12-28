@@ -685,7 +685,7 @@ class B601RsCanSink(RobotCommandSink):
         for idx in range(6):
             j = idx + 1
             row[f"sim_j{j}_deg"] = round(math.degrees(float(self._last_sim_q[idx])), 2)
-            row[f"cmd_j{j}_deg"] = round(math.degrees(float(self._last_motor_cmd_q[idx])), 2)
+            row[f"cmd_j{j}_deg"] = round(math.degrees(float(self._current_cmd_q[idx])), 2)
             row[f"meas_j{j}_deg"] = round(math.degrees(float(self._measured_arm_q[idx])), 2)
             row[f"tau_j{j}_nm"] = round(float(self._last_tau_ff[idx]), 2)
         try:

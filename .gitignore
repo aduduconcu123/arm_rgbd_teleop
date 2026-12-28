@@ -12,3 +12,9 @@ ws_dump.txt
 *.zip
 .pytest_cache/
 *.egg-info/
+hand_telemetry_*.csv
+hand_telemetry_*.joints.txt
+b601_rs_session_*.csv
+*.joints.txt
+*.log
+

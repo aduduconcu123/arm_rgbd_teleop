@@ -261,7 +261,7 @@ def compute_wrist_pitch_roll_3d(
     if fwd_norm < 1e-6:
         return None
     v_fwd = v_fwd / fwd_norm
-    pitch_rad = math.atan2(-float(v_fwd[1]), -float(v_fwd[2]))
+    pitch_rad = math.asin(float(np.clip(-float(v_fwd[1]), -1.0, 1.0)))
 
     v_side = lm[5] - lm[17]
     side_norm = float(np.linalg.norm(v_side))
@@ -327,6 +327,77 @@ def landmark_depth(mask: np.ndarray, depth_m: np.ndarray, u: int, v: int,
         return None
     estimate = float(np.median(values))
     return palm_depth_m if abs(estimate - palm_depth_m) > max_delta_m else estimate
+
+
+# Hòa trộn hướng cổ tay thích nghi từ mặt phẳng lòng bàn tay depth bằng SVD (giảm nén góc MediaPipe khi cụp sâu).
+def fuse_palm_plane_svd(depth_m: np.ndarray, palm_mask: np.ndarray,
+                        palm_depth_m: float, intr: CameraIntrinsics,
+                        world_quat: np.ndarray, config: dict
+                        ) -> tuple[np.ndarray, float, float]:
+    """Fuse MediaPipe palm orientation with an SVD-fitted metric 3D depth plane on SO(3)."""
+    if (palm_mask.shape != depth_m.shape or intr.fx <= 0 or intr.fy <= 0 or
+            not math.isfinite(palm_depth_m) or palm_depth_m <= 0.0 or
+            not np.all(np.isfinite(world_quat)) or float(np.linalg.norm(world_quat)) < 1e-8):
+        return world_quat, 0.0, 0.0
+    stride = max(1, int(config.get("plane_stride", 2)))
+    min_points = int(config.get("plane_min_points", 40))
+    max_delta = float(config.get("plane_max_depth_delta_m", 0.06))
+    sub_mask = palm_mask[::stride, ::stride]
+    sub_depth = depth_m[::stride, ::stride]
+    valid = ((sub_mask > 0) & np.isfinite(sub_depth) & (sub_depth > 0.0) &
+             (np.abs(sub_depth - palm_depth_m) <= max_delta))
+    ys, xs = np.nonzero(valid)
+    if xs.size < min_points:
+        return world_quat, 0.0, 0.0
+    u = (xs * stride).astype(np.float32)
+    v = (ys * stride).astype(np.float32)
+    z = sub_depth[ys, xs].astype(np.float32)
+    points = np.column_stack(((u - intr.ppx) * z / intr.fx,
+                              (v - intr.ppy) * z / intr.fy, z)).astype(np.float32)
+    med_z = float(np.median(z))
+    mad_z = float(np.median(np.abs(z - med_z)))
+    z_tol = max(0.012, 2.5 * 1.4826 * mad_z)
+    keep = np.abs(z - med_z) <= z_tol
+    points = points[keep]
+    if points.shape[0] < min_points:
+        return world_quat, 0.0, 0.0
+    center = np.mean(points, axis=0)
+    _, s, vt = np.linalg.svd(points - center, full_matrices=False)
+    if s.size < 3 or not (np.all(np.isfinite(s)) and np.all(np.isfinite(vt))):
+        return world_quat, 0.0, 0.0
+    aspect = float(s[1] / max(float(s[0]), 1e-6))
+    planarity = float(1.0 - float(s[2]) / max(float(s[1]), 1e-6))
+    min_pl = float(config.get("plane_min_planarity", 0.65))
+    if aspect < 0.25 or planarity < min_pl:
+        return world_quat, planarity, 0.0
+    z_new = vt[2].astype(np.float64)
+    z_norm = float(np.linalg.norm(z_new))
+    if z_norm < 1e-6:
+        return world_quat, planarity, 0.0
+    z_new /= z_norm
+    r_mp = Rotation.from_quat(world_quat).as_matrix()
+    if float(np.dot(z_new, r_mp[:, 2])) < 0.0:
+        z_new = -z_new
+    if abs(float(z_new[2])) < float(config.get("plane_min_facing_z", 0.45)):
+        return world_quat, planarity, 0.0
+    x_mp = r_mp[:, 0].astype(np.float64)
+    x_new = x_mp - float(np.dot(x_mp, z_new)) * z_new
+    x_norm = float(np.linalg.norm(x_new))
+    if x_norm < 1e-4:
+        return world_quat, planarity, 0.0
+    x_new /= x_norm
+    y_new = np.cross(z_new, x_new)
+    y_norm = float(np.linalg.norm(y_new))
+    if y_norm < 1e-6:
+        return world_quat, planarity, 0.0
+    y_new /= y_norm
+    q_plane = Rotation.from_matrix(np.column_stack((x_new, y_new, z_new))).as_quat()
+    max_angle = np.deg2rad(float(config.get("plane_max_angle_deg", 55.0)))
+    if quaternion_angle(q_plane, world_quat) > max_angle:
+        return world_quat, planarity, 0.0
+    conf = float(np.clip((planarity - min_pl) / max(0.92 - min_pl, 1e-3), 0.0, 1.0))
+    w = float(np.clip(float(config.get("plane_fusion_alpha_max", 0.78)), 0.0, 0.90)) * conf
+    return quaternion_slerp(world_quat, q_plane, w), planarity, w
 
 
 # Hiệu chỉnh nhẹ hướng bàn tay MediaPipe bằng tọa độ 3D đo thực từ cảm biến độ sâu.
@@ -407,6 +478,8 @@ class HandRGBDTracker:
         self._last_jaw_roll_rad: float | None = None
         self._jaw_roll_glitch_frames = 0
         self._jaw_roll_glitch_candidate: float | None = None
+        self._last_plane_planarity: float = 0.0
+        self._last_plane_weight: float = 0.0
         self._pending_core: tuple[int, int, tuple] | None = None
         self._last_palm_world_5: np.ndarray | None = None
         self._roi_velocity_uv = np.zeros(2, dtype=np.float32)
@@ -722,20 +795,20 @@ class HandRGBDTracker:
         self._orient_safe_streak = 0
         self._prev_mp_ok = False
 
-    # Kiểm tra 5 đầu ngón tay (LM[4, 8, 12, 16, 20]) có chạm sát mép khung hình không.
+    # Kiểm tra 5 khớp cứng lòng bàn tay (LM[0, 5, 9, 13, 17]) có chạm sát mép khung hình không.
     @staticmethod
     def _is_edge_clipped(
         landmarks_uv: np.ndarray | None,
         frame_h: int,
         frame_w: int,
-        bottom_ratio: float = 0.965,
+        bottom_ratio: float = 0.985,
         side_ratio: float = 0.025,
     ) -> bool:
         if landmarks_uv is None or landmarks_uv.shape != (21, 2) or frame_h <= 0 or frame_w <= 0:
             return False
-        tips = landmarks_uv[[4, 8, 12, 16, 20]]
-        u = tips[:, 0]
-        v = tips[:, 1]
+        palm = landmarks_uv[[0, 5, 9, 13, 17]]
+        u = palm[:, 0]
+        v = palm[:, 1]
         return bool(np.any(
             (v > bottom_ratio * frame_h)
             | (v < side_ratio * frame_h)
@@ -746,7 +819,7 @@ class HandRGBDTracker:
     # Đóng băng hướng Pitch/Roll tại frame sạch 2–3 frame trước khi chạm mép ảnh hoặc tụt mp_ok.
     def _apply_edge_orientation_freeze(self, out: HandObservation, frame_h: int, frame_w: int) -> None:
         seg_cfg = self.config.get("segmentation", {})
-        bottom_ratio = float(seg_cfg.get("edge_hold_bottom_ratio", 0.965))
+        bottom_ratio = float(seg_cfg.get("edge_hold_bottom_ratio", 0.985))
         side_ratio = float(seg_cfg.get("edge_hold_side_ratio", 0.025))
         edge_clipped = self._is_edge_clipped(
             out.landmarks_uv, frame_h, frame_w, bottom_ratio=bottom_ratio, side_ratio=side_ratio
@@ -1606,6 +1679,16 @@ class HandRGBDTracker:
         # Lấy độ sâu ổn định quanh điểm neo cổ tay–lòng bàn tay (đã lọc median 3x3 cục bộ) và chặn gai nhảy.
         anchor_mask = np.zeros((ay1 - ay0, ax1 - ax0), np.uint8)
         cv2.circle(anchor_mask, (ax - ax0, ay - ay0), int(round(anchor_radius)), 255, -1)
+        # Giao vòng tròn điểm neo với đa giác lòng bàn tay để không bao giờ liếm sang độ sâu nền.
+        ix0, iy0 = max(ax0, x0), max(ay0, y0)
+        ix1, iy1 = min(ax1, x1), min(ay1, y1)
+        anchor_in_palm = np.zeros_like(anchor_mask)
+        if ix1 > ix0 and iy1 > iy0:
+            anchor_in_palm[(iy0 - ay0):(iy1 - ay0), (ix0 - ax0):(ix1 - ax0)] = cv2.bitwise_and(
+                anchor_mask[(iy0 - ay0):(iy1 - ay0), (ix0 - ax0):(ix1 - ax0)],
+                palm_crop[(iy0 - y0):(iy1 - y0), (ix0 - x0):(ix1 - x0)],
+            )
+        anchor_mask = anchor_in_palm
         anchor_config = {**self._core_config,
                          "palm_min_valid_pixels": int(cfg.get("depth_anchor_min_valid_pixels", 8)),
                          "palm_core_fraction": 0.25}
@@ -2106,13 +2189,24 @@ class HandRGBDTracker:
             elif self.orientation_mode == "hybrid_palm_plane":
                 candidate = self._landmark_orientation(color_bgr, depth_m, mask,
                                                         float(out.position_m[2]), intr)
-                if (candidate is not None and self.config["segmentation"]["mode"] == "mediapipe_depth"
-                        and self.config["orientation"].get("fusion_alpha", 0.20) > 0.0
-                        and self._last_palm_world_5 is not None and out.landmarks_uv is not None):
-                    candidate = fuse_palm_orientation(
-                        self._last_palm_world_5, out.landmarks_uv[[0, 5, 9, 13, 17]],
-                        depth_m, mask, float(out.position_m[2]), intr, candidate,
-                        self.config["orientation"])
+                self._last_plane_planarity = 0.0
+                self._last_plane_weight = 0.0
+                if candidate is not None and self.config["segmentation"]["mode"] == "mediapipe_depth":
+                    ori_cfg = self.config["orientation"]
+                    plane_w = 0.0
+                    if bool(ori_cfg.get("plane_fusion_enabled", True)):
+                        candidate, pl, plane_w = fuse_palm_plane_svd(
+                            depth_m, mask, float(out.position_m[2]), intr, candidate, ori_cfg
+                        )
+                        self._last_plane_planarity = pl
+                        self._last_plane_weight = plane_w
+                    if (plane_w <= 1e-4
+                            and float(ori_cfg.get("fusion_alpha", 0.20)) > 0.0
+                            and self._last_palm_world_5 is not None and out.landmarks_uv is not None):
+                        candidate = fuse_palm_orientation(
+                            self._last_palm_world_5, out.landmarks_uv[[0, 5, 9, 13, 17]],
+                            depth_m, mask, float(out.position_m[2]), intr, candidate,
+                            ori_cfg)
                 out.quaternion_xyzw = self.rotation_filter.update(candidate)
                 out.mp_ok = (candidate is not None and self.lost_frames == 0
                              and not self.rotation_filter.last_rejected)
@@ -2121,6 +2215,13 @@ class HandRGBDTracker:
                 out.quaternion_xyzw = self.rotation_filter.update(candidate)
             if out.quaternion_xyzw is not None:
                 self.previous_rotation = out.quaternion_xyzw.copy()
+            if (out.quaternion_xyzw is not None
+                    and self.orientation_mode == "hybrid_palm_plane"
+                    and np.all(np.isfinite(out.quaternion_xyzw))):
+                x_fused = Rotation.from_quat(out.quaternion_xyzw).as_matrix()[:, 0]
+                fused_pitch_rad = math.asin(float(np.clip(-float(x_fused[1]), -1.0, 1.0)))
+                self._last_wrist_pitch_3d = fused_pitch_rad
+                out.wrist_pitch_3d_rad = fused_pitch_rad
             # Chống gãy góc khi tay chạm mép khung hình hoặc tụt mp_ok (rollback về 2–3 frame sạch gần nhất).
             self._apply_edge_orientation_freeze(out, color_bgr.shape[0], color_bgr.shape[1])
             # Tách vị trí 3D khỏi xoay/cụp cổ tay bằng PoseDecoupler 4 lớp (tắt Pitch-Z-Hold 1 trục khi bật để tránh trùng).

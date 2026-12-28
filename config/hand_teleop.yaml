@@ -58,7 +58,7 @@ segmentation:
   mp_model_complexity: 1
   mp_min_detection_confidence: 0.35
   mp_min_tracking_confidence: 0.35
-  edge_hold_bottom_ratio: 0.965
+  edge_hold_bottom_ratio: 0.985
   edge_hold_side_ratio: 0.025
   roi_depth_median_filter: true
   rescue_enabled: false
@@ -70,13 +70,13 @@ segmentation:
   palm_min_valid_pixels: 18
   depth_anchor_radius_px: 12
   depth_anchor_min_valid_pixels: 8
-  depth_gate_m: 0.065
+  depth_gate_m: 0.050
   depth_gate_min_pixels: 8
-  depth_glitch_m: 0.060
-  depth_glitch_hold_frames: 2
+  depth_glitch_m: 0.065
+  depth_glitch_hold_frames: 3
   depth_percentile: 50
   depth_ema_alpha: 0.55
-  pitch_z_hold_enabled: true
+  pitch_z_hold_enabled: false
   pitch_z_hold_enter_deg_s: 12.0
   pitch_z_hold_exit_deg_s: 8.0
   pitch_z_hold_settle_s: 0.15
@@ -88,7 +88,7 @@ segmentation:
   min_component_extent: 0.16
   max_component_aspect: 4.0
 pose_decoupler:
-  enabled: true
+  enabled: false
   pivot_gain: 1.0
   pivot_max_offset_m: 0.065
   pivot_offset_ema_alpha: 0.35
@@ -96,12 +96,12 @@ pose_decoupler:
   shape_ratio_min: 0.70
   shape_ratio_max: 1.35
   rot_lock_enabled: true
-  rot_lock_enter_deg_s: 32.0
+  rot_lock_enter_deg_s: 80.0
   rot_lock_max_hand_speed_m_s: 0.045
-  rot_lock_exit_deg_s: 12.0
+  rot_lock_exit_deg_s: 50.0
   rot_lock_settle_s: 0.08
   rot_lock_breakout_m: 0.020
-  sphere_deadband_m: 0.010
+  sphere_deadband_m: 0.003
 gripper:
   mode: claw_4f  # claw_4f (4-finger + thumb occlusion-aware), bounding_sphere, or pinch
   claw_4f_closed_ratio: 0.42
@@ -155,8 +155,15 @@ orientation:
   jaw_roll_min_span_px: 18.0
   fusion_min_landmarks: 4
   fusion_max_depth_spread_m: 0.08
-  fusion_max_angle_deg: 25.0
-  fusion_alpha: 0.0
+  fusion_max_angle_deg: 40.0
+  fusion_alpha: 0.35
+  plane_fusion_enabled: true
+  plane_stride: 2
+  plane_min_points: 40
+  plane_max_depth_delta_m: 0.06
+  plane_min_planarity: 0.65
+  plane_max_angle_deg: 55.0
+  plane_fusion_alpha_max: 0.78
   wrist_filter_alpha: 0.18
 debug:
   show_overlay: false  # Toggle ROI, skeleton, and palm core with v.
@@ -165,8 +172,8 @@ filters:
   pos_deadzone_m: 0.0035  # Hand displacement deadzone, meters.
   rot_deadzone_deg: 1.0
   rotation_deadzone_deg: 1.0
-  min_cutoff: 0.45
-  beta: 0.15
+  min_cutoff: 1.0
+  beta: 1.2
   d_cutoff: 1.0
   slerp_alpha: 0.45
   slerp_fast_alpha: 0.85
@@ -175,7 +182,7 @@ filters:
   rotation_outlier_reacquire_frames: 3
   rotation_outlier_consistency_deg: 18.0
   rotation_reacquire_max_deg: 65.0
-  max_step_m: 0.006
+  max_step_m: 0.015
   max_rot_step_deg: 120.0
   gripper_debounce_frames: 2
 vertical_motion:
@@ -188,10 +195,10 @@ mapper:
   calib_auto: false
   calib_auto_hold_s: 0.0
   pitch_only_wrist: false
-  wrist_orientation_mode: relative_frame  # relative_frame (R_rel = R_home.T @ R_hand), world_3d, or jaw_2d
+  wrist_orientation_mode: world_3d  # world_3d (vertical camera elevation + RGB-D SVD fusion), relative_frame, or jaw_2d
   roll_source: knuckle_2d  # knuckle_2d (2D LM[5]-LM[17], immune to 3D flip) or relative_frame
   absolute_wrist_angles: false
-  wrist_pitch_sign: -1.0
+  wrist_pitch_sign: 1.0
   wrist_roll_sign: 1.0
   wrist_angle_ema_alpha: 0.22
   wrist_pitch_ema_alpha: 0.22
@@ -199,10 +206,10 @@ mapper:
   wrist_deadzone_deg: 4.0
   wrist_pitch_deadzone_deg: 3.5
   wrist_roll_deadzone_deg: 14.0
-  wrist_pitch_limit_deg: 80.0
+  wrist_pitch_limit_deg: 85.0
   wrist_roll_limit_deg: 110.0
   wrist_roll_high_pitch_deg: 70.0
-  pitch_scale: 1.8
+  pitch_scale: 1.35
   max_pitch_rad: 1.05
   pitch_sign: 1.0
   pitch_deadzone_rad: 0.05
@@ -232,8 +239,8 @@ mapper:
   homing_max_angle_deg: 18.0
   auto_pause_on_loss_s: 0.6  # Auto-transition TRACKING -> PAUSED after continuous hand loss to prevent chasing old home.
   position_scale: 1.25
-  position_scale_xyz: [1.2, 1.2, 1.65]
-  adaptive_scaling_enabled: true
+  position_scale_xyz: [1.2, 1.8, 1.75]
+  adaptive_scaling_enabled: false
   adaptive_x_fixed_scale: 1.35
   adaptive_scale_min: 0.90
   adaptive_scale_max: 1.85
@@ -255,9 +262,9 @@ mapper:
   home_position_m: [0.30, 0.0, 0.25]
   home_quaternion_xyzw: [0.0, 0.0, 0.0, 1.0]
   workspace_m:
-    min: [-0.40, -0.35, 0.06]
-    max: [0.52, 0.40, 0.55]
-  workspace_radius_m: [0.12, 0.52]
+    min: [-0.40, -0.45, -0.15]
+    max: [0.52, 0.45, 0.55]
+  workspace_radius_m: [0.12, 0.58]
   rotation_axes_enabled: [true, true, true]
   lock_wrist_orientation: false
 mujoco:
@@ -336,8 +343,8 @@ b601_rs:
   max_speed_deg_s: 10.0
   min_speed_deg_s: 5.0
   max_speed_ceiling_deg_s: 90.0
-  max_accel_deg_s2: 32.0
-  target_smooth_tau_s: 0.085
+  max_accel_deg_s2: 105.0
+  target_smooth_tau_s: 0.030
   tau_ff_ema_alpha: 0.25
   use_vel_feedforward: true
   max_ik_jump_rad: 0.45
@@ -364,11 +371,11 @@ sim_overrides:
     depth_ema_alpha: 0.85
     position_median_window: 1
   pose_decoupler:
-    sphere_deadband_m: 0.008
-    rot_lock_enter_deg_s: 32.0
+    sphere_deadband_m: 0.003
+    rot_lock_enter_deg_s: 80.0
     rot_lock_max_hand_speed_m_s: 0.045
     rot_lock_breakout_m: 0.020
-    rot_lock_exit_deg_s: 12.0
+    rot_lock_exit_deg_s: 50.0
     rot_lock_settle_s: 0.08
   filters:
     max_step_m: 0.18
